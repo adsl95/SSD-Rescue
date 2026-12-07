@@ -1,6 +1,4 @@
-using Microsoft.Data.Sqlite;
 using System.Diagnostics;
-using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -8,894 +6,285 @@ namespace SSDRescue;
 
 public sealed class MainForm : Form
 {
-    readonly TextBox sourceBox = new() { Dock = DockStyle.Fill };
-    readonly TextBox targetBox = new() { Dock = DockStyle.Fill };
-    readonly Button startButton = new() { Text = "开始 / 继续", AutoSize = true };
-    readonly Button pauseButton = new() { Text = "暂停", AutoSize = true, Enabled = false };
-    readonly Button rescanButton = new() { Text = "重新扫描磁盘", AutoSize = true };
-    readonly Label status = new() { Text = "未开始", AutoSize = true };
-    readonly Label counters = new() { Text = "", AutoSize = true };
-    readonly ProgressBar progress = new() { Dock = DockStyle.Fill, Minimum = 0, Maximum = 100 };
-    readonly RichTextBox logBox = new() { Dock = DockStyle.Fill, ReadOnly = true };
-    CancellationTokenSource? cts;
-    readonly JobDb db;
-    string? jobId;
-    bool closing;
+    private readonly TextBox _source=new(){Dock=DockStyle.Fill};
+    private readonly TextBox _target=new(){Dock=DockStyle.Fill};
+    private readonly TextBox _taskName=new(){Dock=DockStyle.Fill};
+    private readonly ComboBox _tasks=new(){DropDownStyle=ComboBoxStyle.DropDownList,Dock=DockStyle.Fill};
+    private readonly Label _status=new(){Text="请选择或创建任务",AutoSize=true};
+    private readonly Label _current=new(){Text="当前文件：—",AutoSize=true};
+    private readonly Label _counts=new(){Text="",AutoSize=true};
+    private readonly ProgressBar _progress=new(){Dock=DockStyle.Fill,Minimum=0,Maximum=100};
+    private readonly RichTextBox _log=new(){Dock=DockStyle.Fill,ReadOnly=true};
+    private readonly DataGridView _files=new(){Dock=DockStyle.Fill,ReadOnly=true,AllowUserToAddRows=false,AllowUserToDeleteRows=false,AutoGenerateColumns=false,SelectionMode=DataGridViewSelectionMode.FullRowSelect,RowHeadersVisible=false};
+    private readonly Button _start=new(){Text="开始 / 继续",AutoSize=true};
+    private readonly Button _pause=new(){Text="暂停",AutoSize=true,Enabled=false};
+    private TaskCatalog _catalog;
+    private string _catalogRoot;
+    private string? _selectedId;
+    private CancellationTokenSource? _cts;
 
     public MainForm()
     {
-        Text = "SSDRescue - 安全数据抢救";
-        Width = 900;
-        Height = 620;
-        MinimumSize = new Size(760, 520);
-
-        string dataDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "SSDRescue");
-        Directory.CreateDirectory(dataDir);
-        db = new JobDb(Path.Combine(dataDir, "jobs.db"));
-
-        var saved = db.GetLastJob();
-        if (saved.HasValue)
+        Text="SSD-Rescue V3 - 分段数据抢救"; Width=1120; Height=780; MinimumSize=new Size(900,650);
+        _catalogRoot=ResolveStorageRoot();
+        _catalog=new TaskCatalog(_catalogRoot);
+        BuildUi();
+        RefreshTasks();
+        FormClosing+=OnClosing;
+        Shown+=async(_,_)=>
         {
-            jobId = saved.Value.Id;
-            sourceBox.Text = saved.Value.Source;
-            targetBox.Text = saved.Value.Target;
-        }
-
-        var root = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            Padding = new Padding(10),
-            ColumnCount = 2,
-            RowCount = 7
+            _status.Text="正在检查并导入旧版 V2 任务（旧数据库不会被修改）…";
+            await Task.Run(()=>LegacyV2Importer.TryImport(_catalog,Path.Combine(_catalogRoot,"jobs.db"),Log));
+            RefreshTasks();
+            if(_tasks.Items.Count>0)_status.Text="旧任务检查完成。请选择任务继续。";
+            else _status.Text="请选择或创建任务";
         };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-
-        root.Controls.Add(new Label { Text = "源目录", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
-        root.Controls.Add(sourceBox, 1, 0);
-        root.Controls.Add(new Label { Text = "目标目录", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 1);
-        root.Controls.Add(targetBox, 1, 1);
-
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
-        var chooseS = new Button { Text = "选择源", AutoSize = true };
-        var chooseT = new Button { Text = "选择目标", AutoSize = true };
-        chooseS.Click += (_, _) => Pick(sourceBox);
-        chooseT.Click += (_, _) => Pick(targetBox);
-        startButton.Click += async (_, _) => await StartAsync();
-        pauseButton.Click += (_, _) => cts?.Cancel();
-        rescanButton.Click += (_, _) => RunRescan();
-        buttons.Controls.AddRange([chooseS, chooseT, startButton, pauseButton, rescanButton]);
-
-        root.Controls.Add(buttons, 0, 2);
-        root.SetColumnSpan(buttons, 2);
-        root.Controls.Add(status, 0, 3);
-        root.SetColumnSpan(status, 2);
-        root.Controls.Add(counters, 0, 4);
-        root.SetColumnSpan(counters, 2);
-        root.Controls.Add(progress, 0, 5);
-        root.SetColumnSpan(progress, 2);
-        root.Controls.Add(logBox, 0, 6);
-        root.SetColumnSpan(logBox, 2);
-        Controls.Add(root);
-
-        FormClosing += MainForm_FormClosing;
-        UpdateCounters();
     }
 
-    void MainForm_FormClosing(object? sender, FormClosingEventArgs e)
+    private void BuildUi()
     {
-        if (cts is null)
-            return;
-
-        // The copy operation is cancellation-aware and checkpoints after each
-        // flushed chunk. Give it a chance to close its handles before exit.
-        closing = true;
-        cts.Cancel();
-        e.Cancel = true;
-        status.Text = "正在安全停止，请稍候……";
-        pauseButton.Enabled = false;
-        startButton.Enabled = false;
-
-        _ = WaitForCloseAsync();
+        var root=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(10),ColumnCount=2,RowCount=10};
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,105));root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,36));root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,42));root.RowStyles.Add(new RowStyle(SizeType.Absolute,28));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,26));root.RowStyles.Add(new RowStyle(SizeType.Absolute,28));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent,48));root.RowStyles.Add(new RowStyle(SizeType.Percent,52));
+        root.Controls.Add(new Label{Text="任务列表",AutoSize=true,Anchor=AnchorStyles.Left},0,0);root.Controls.Add(_tasks,1,0);
+        root.Controls.Add(new Label{Text="任务名称",AutoSize=true,Anchor=AnchorStyles.Left},0,1);root.Controls.Add(_taskName,1,1);
+        root.Controls.Add(new Label{Text="源目录",AutoSize=true,Anchor=AnchorStyles.Left},0,2);root.Controls.Add(_source,1,2);
+        root.Controls.Add(new Label{Text="目标目录",AutoSize=true,Anchor=AnchorStyles.Left},0,3);root.Controls.Add(_target,1,3);
+        var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false};
+        var pickSource=new Button{Text="选择源目录",AutoSize=true};var pickTarget=new Button{Text="选择目标目录",AutoSize=true};
+        var create=new Button{Text="创建新任务",AutoSize=true};var rename=new Button{Text="重命名任务",AutoSize=true};
+        var delete=new Button{Text="删除任务记录",AutoSize=true};var cleanDelete=new Button{Text="删除任务并清理未完成临时文件",AutoSize=true};
+        var storage=new Button{Text="数据保存位置…",AutoSize=true};var rescan=new Button{Text="重新扫描磁盘",AutoSize=true};
+        pickSource.Click+=(_,_)=>PickFolder(_source,"选择要抢救的源目录");pickTarget.Click+=(_,_)=>PickFolder(_target,"选择备份目标目录");
+        create.Click+=(_,_)=>CreateTask();rename.Click+=(_,_)=>RenameTask();delete.Click+=(_,_)=>DeleteTask(false);cleanDelete.Click+=(_,_)=>DeleteTask(true);
+        storage.Click+=(_,_)=>ChooseStorage();rescan.Click+=(_,_)=>RunRescan();
+        actions.Controls.AddRange([pickSource,pickTarget,create,rename,delete,cleanDelete,storage,rescan,_start,_pause]);
+        _start.Click+=async(_,_)=>await StartAsync();_pause.Click+=(_,_)=>_cts?.Cancel();
+        root.Controls.Add(actions,0,4);root.SetColumnSpan(actions,2);
+        root.Controls.Add(_status,0,5);root.SetColumnSpan(_status,2);
+        root.Controls.Add(_current,0,6);root.SetColumnSpan(_current,2);
+        root.Controls.Add(_counts,0,7);root.SetColumnSpan(_counts,2);
+        root.Controls.Add(_progress,0,8);root.SetColumnSpan(_progress,2);
+        var split=new SplitContainer{Dock=DockStyle.Fill,Orientation=Orientation.Horizontal,SplitterDistance=230};
+        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="相对路径",DataPropertyName="RelativePath",Width=520});
+        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="大小",DataPropertyName="LengthText",Width=100});
+        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="状态",DataPropertyName="Status",Width=100});
+        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="SHA-256",DataPropertyName="Sha256",AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill});
+        split.Panel1.Controls.Add(_files);split.Panel2.Controls.Add(_log);
+        root.Controls.Add(split,0,9);root.SetColumnSpan(split,2);Controls.Add(root);
+        _tasks.SelectedIndexChanged+=(_,_)=>LoadSelectedTask();
     }
 
-    async Task WaitForCloseAsync()
+    private void PickFolder(TextBox box,string description)
     {
-        while (cts is not null)
-            await Task.Delay(50);
-
-        if (!IsDisposed)
-            BeginInvoke(Close);
+        using var d=new FolderBrowserDialog{Description=description,UseDescriptionForTitle=true};
+        if(Directory.Exists(box.Text))d.SelectedPath=box.Text;
+        if(d.ShowDialog(this)==DialogResult.OK){box.Text=d.SelectedPath;if(box==_source)_taskName.Text=SuggestTaskName(box.Text);}
     }
 
-    void Pick(TextBox box)
+    private string SuggestTaskName(string source)
     {
-        using var d = new FolderBrowserDialog { Description = "选择目录" };
-        if (Directory.Exists(box.Text))
-            d.SelectedPath = box.Text;
-        if (d.ShowDialog(this) == DialogResult.OK)
-            box.Text = d.SelectedPath;
-    }
-
-    async Task StartAsync()
-    {
-        if (cts is not null)
-            return;
-
-        string src;
-        string dst;
         try
         {
-            src = NormalizePath(Path.GetFullPath(sourceBox.Text.Trim()));
-            dst = NormalizePath(Path.GetFullPath(targetBox.Text.Trim()));
+            string full=Path.GetFullPath(source);string root=Path.GetPathRoot(full)??"";
+            string display=VolumeIdentity.GetDisplayName(full);
+            bool isRoot=string.Equals(Path.TrimEndingDirectorySeparator(full),Path.TrimEndingDirectorySeparator(root),StringComparison.OrdinalIgnoreCase);
+            string folder=isRoot?"全盘抢救":new DirectoryInfo(full).Name;
+            return $"{display}-{folder}";
         }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, "路径无效：" + ex.Message, "SSDRescue", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return;
-        }
+        catch{return "数据抢救任务";}
+    }
 
-        if (!Directory.Exists(src))
-        {
-            MessageBox.Show(this, "源目录不存在。", "SSDRescue", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
-
-        uint sourceSerial;
+    private void CreateTask()
+    {
+        if(string.IsNullOrWhiteSpace(_source.Text)||string.IsNullOrWhiteSpace(_target.Text))
+        {MessageBox.Show(this,"请分别选择源目录和目标目录。");return;}
+        string src,dst,name;
+        try{src=Normalize(_source.Text);dst=Normalize(_target.Text);name=_taskName.Text.Trim();}
+        catch(Exception ex){MessageBox.Show(this,"请先填写有效的源目录和目标目录。\r\n"+ex.Message);return;}
+        if(!Directory.Exists(src)){MessageBox.Show(this,"源目录不存在。");return;}
+        if(string.IsNullOrWhiteSpace(name)){name=SuggestTaskName(src);_taskName.Text=name;}
+        if(string.IsNullOrWhiteSpace(dst)){MessageBox.Show(this,"请先选择目标目录。");return;}
+        if(string.Equals(src,dst,StringComparison.OrdinalIgnoreCase)||IsSubdirectory(dst,src)){MessageBox.Show(this,"目标目录不能与源目录相同，也不能位于源目录内部。");return;}
         try
         {
-            sourceSerial = VolumeIdentity.GetSerial(src);
+            Directory.CreateDirectory(dst);uint serial=VolumeIdentity.GetSerial(src);string label=VolumeIdentity.GetVolumeLabel(src);
+            string id=_catalog.CreateTask(name,src,dst,serial,label);RefreshTasks(id);Log($"已创建任务：{name}");
         }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, "无法读取源磁盘卷标识：" + ex.Message, "SSDRescue", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return;
-        }
+        catch(Exception ex){MessageBox.Show(this,"创建任务失败："+ex.Message,"SSD-Rescue",MessageBoxButtons.OK,MessageBoxIcon.Error);}
+    }
 
-        if (string.Equals(src, dst, StringComparison.OrdinalIgnoreCase))
-        {
-            MessageBox.Show(this, "源目录和目标目录不能相同。", "SSDRescue", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
+    private void RenameTask()
+    {
+        if(_selectedId is null)return;string name=_taskName.Text.Trim();if(name.Length==0){MessageBox.Show(this,"任务名称不能为空。");return;}
+        _catalog.Rename(_selectedId,name);RefreshTasks(_selectedId);Log("任务已重命名："+name);
+    }
 
-        if (IsSubdirectory(dst, src))
-        {
-            MessageBox.Show(this, "为了防止递归复制，目标目录不能位于源目录内部。", "SSDRescue", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
-
+    private void DeleteTask(bool cleanPartials)
+    {
+        if(_selectedId is null)return;var task=_catalog.GetTask(_selectedId);if(task is null)return;
+        string scope=cleanPartials?"删除任务记录，并尝试删除该任务目标目录中对应的 .partial 未完成文件。":"只删除任务数据库和任务记录。";
+        string warning=$"确定删除任务“{task.Name}”吗？\r\n\r\n源目录：{task.Source}\r\n目标目录：{task.Target}\r\n\r\n{scope}\r\n\r\n无论哪种操作，都不会删除已完成的备份文件。";
+        if(MessageBox.Show(this,warning,"确认删除任务",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
         try
         {
-            Directory.CreateDirectory(dst);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, "无法创建目标目录：" + ex.Message, "SSDRescue",
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return;
-        }
-
-        jobId ??= Guid.NewGuid().ToString("N");
-
-        // Once a job has a file list, its source/target are deliberately fixed.
-        // Changing them would make the existing relative-path database refer to
-        // a different disk and could cause an unsafe copy.
-        var existing = db.GetJob(jobId);
-        if (existing.HasValue && db.FileCount(jobId) > 0)
-        {
-            if (!string.Equals(NormalizePath(existing.Value.Source), src, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(NormalizePath(existing.Value.Target), dst, StringComparison.OrdinalIgnoreCase))
+            if(cleanPartials)
             {
-                MessageBox.Show(this,
-                    "这个任务已经建立文件清单，源目录和目标目录不能更改。\r\n\r\n" +
-                    "如果要处理另一组目录，请建立新的任务。当前版本为了数据安全不会自动迁移任务。",
-                    "SSDRescue", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                string? dbPath=_catalog.GetDatabasePath(task.Id);
+                if(dbPath is not null)
+                {
+                    var db=new TaskDatabase(dbPath);
+                    foreach(var f in db.GetFiles())
+                    {
+                        try
+                        {
+                            string p=SafePath.UnderRoot(task.Target,f.RelativePath)+".partial";
+                            if(File.Exists(p))File.Delete(p);
+                        }
+                        catch(Exception ex){Log("临时文件未能删除："+f.RelativePath+" / "+ex.Message);}
+                    }
+                }
+            }
+            _catalog.DeleteTaskRecord(task.Id);Log("任务记录已删除；目标目录中的已完成文件均保留。");RefreshTasks();
+        }
+        catch(Exception ex){MessageBox.Show(this,"删除任务时发生错误："+ex.Message);}
+    }
+
+    private void ChooseStorage()
+    {
+        var portable=Path.Combine(AppContext.BaseDirectory,"SSDRescueData");
+        var appData=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SSDRescue");
+        var choice=MessageBox.Show(this,$"当前数据位置：\r\n{_catalogRoot}\r\n\r\n是：切换到软件目录（便携模式）\r\n否：切换到当前用户 AppData\r\n取消：不更改\r\n\r\n注意：切换位置不会自动搬移现有任务。", "任务数据库位置",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Information);
+        if(choice==DialogResult.Cancel)return;
+        string next=choice==DialogResult.Yes?portable:appData;
+        try
+        {
+            Directory.CreateDirectory(appData);
+            File.WriteAllText(Path.Combine(appData,"storage-mode.txt"),choice==DialogResult.Yes?"portable":"appdata",Encoding.UTF8);
+            if(string.Equals(Path.GetFullPath(next),Path.GetFullPath(_catalogRoot),StringComparison.OrdinalIgnoreCase))return;
+            _catalogRoot=next;_catalog=new TaskCatalog(next);_selectedId=null;RefreshTasks();Log("已切换任务数据库位置："+next);
+        }
+        catch(Exception ex){MessageBox.Show(this,"无法切换数据保存位置："+ex.Message);}
+    }
+
+    private void RefreshTasks(string? selectId=null)
+    {
+        var list=_catalog.GetTasks();_tasks.BeginUpdate();_tasks.Items.Clear();
+        foreach(var t in list)_tasks.Items.Add(new TaskChoice(t.Id,t.Name));
+        _tasks.EndUpdate();
+        if(selectId is not null){for(int i=0;i<_tasks.Items.Count;i++)if(((_tasks.Items[i] as TaskChoice)?.Id)==selectId){_tasks.SelectedIndex=i;break;}}
+        if(_tasks.SelectedIndex<0&&_tasks.Items.Count>0)_tasks.SelectedIndex=0;
+        if(_tasks.Items.Count==0){_selectedId=null;_source.Clear();_target.Clear();_taskName.Clear();_files.DataSource=null;_counts.Text="没有任务";}
+    }
+
+    private void LoadSelectedTask()
+    {
+        if(_tasks.SelectedItem is not TaskChoice choice)return;
+        var t=_catalog.GetTask(choice.Id);if(t is null)return;_selectedId=t.Id;_taskName.Text=t.Name;_source.Text=t.Source;_target.Text=t.Target;
+        RefreshFileList();UpdateCounters();_status.Text="已载入任务："+t.Name;
+    }
+
+    private void RefreshFileList()
+    {
+        if(_selectedId is null)return;string? path=_catalog.GetDatabasePath(_selectedId);if(path is null||!File.Exists(path)){_files.DataSource=null;return;}
+        var db=new TaskDatabase(path);_files.DataSource=db.GetFiles().Select(f=>new FileRow(f.RelativePath,FormatSize(f.Length),f.Status,f.Sha256??"")).ToList();
+    }
+
+    private async Task StartAsync()
+    {
+        if(_cts is not null)return;
+        if(_selectedId is null){MessageBox.Show(this,"请先创建或选择任务。");return;}
+        var task=_catalog.GetTask(_selectedId);string? dbPath=_catalog.GetDatabasePath(_selectedId);if(task is null||dbPath is null)return;
+        try
+        {
+            if(!string.Equals(Normalize(_source.Text),Normalize(task.Source),StringComparison.OrdinalIgnoreCase) ||
+               !string.Equals(Normalize(_target.Text),Normalize(task.Target),StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show(this,"当前输入框中的源目录或目标目录与已保存任务不一致。为避免把任务进度用于另一组路径，请创建新任务，而不要直接修改现有任务路径。","任务路径已固定",MessageBoxButtons.OK,MessageBoxIcon.Warning);
                 return;
             }
-
-            if (existing.Value.SourceSerial != 0 && existing.Value.SourceSerial != sourceSerial)
-            {
-                MessageBox.Show(this,
-                    "源目录所在磁盘的卷标识已经变化。\r\n\r\n" +
-                    "为了防止掉盘后盘符被其他磁盘重新占用，程序不会继续复制。请确认原 SSD 已重新连接，并使用原来的卷。",
-                    "SSDRescue", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
         }
-        else
-        {
-            db.UpsertJob(jobId, src, dst, sourceSerial);
-        }
-
-        cts = new CancellationTokenSource();
-        startButton.Enabled = false;
-        pauseButton.Enabled = true;
-
+        catch(Exception ex){MessageBox.Show(this,"任务路径无效："+ex.Message);return;}
         try
         {
-            if (db.FileCount(jobId) == 0)
-            {
-                Log("正在建立文件清单……");
-                try
-                {
-                    await Task.Run(() => ScanFiles(jobId!, src, cts.Token), cts.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    status.Text = "已暂停";
-                    Log("建立文件清单已暂停。可以继续。" );
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    Log("建立文件清单失败：" + ex.Message);
-                    return;
-                }
-            }
-
-            await RunRoundsAsync(jobId!, src, dst, cts.Token);
+            if(!Directory.Exists(task.Source)){MessageBox.Show(this,"源目录当前不可访问。请重新连接原磁盘后再继续。");return;}
+            uint serial=VolumeIdentity.GetSerial(task.Source);
+            if(task.SourceSerial!=0&&serial!=task.SourceSerial){MessageBox.Show(this,"源卷序列号与创建任务时不一致。为避免盘符被其他磁盘占用，已拒绝读取。","源磁盘身份不匹配",MessageBoxButtons.OK,MessageBoxIcon.Warning);return;}
+            if(!Directory.Exists(task.Target))Directory.CreateDirectory(task.Target);
         }
-        catch (OperationCanceledException)
-        {
-            status.Text = "已暂停";
-            Log("已暂停。任务状态已保存，可继续。" );
-        }
-        catch (Exception ex)
-        {
-            status.Text = "程序错误";
-            Log("程序错误：" + ex);
-        }
-        finally
-        {
-            var old = cts;
-            cts = null;
-            old?.Dispose();
-            pauseButton.Enabled = false;
-            startButton.Enabled = !closing;
-            UpdateCounters();
-        }
-    }
+        catch(Exception ex){MessageBox.Show(this,"启动前检查失败："+ex.Message);return;}
 
-    void ScanFiles(string id, string src, CancellationToken ct)
-    {
-        foreach (var f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
-        {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                var fi = new FileInfo(f);
-                if (fi.Exists)
-                    db.AddFile(id, Path.GetRelativePath(src, f), fi.Length, fi.LastWriteTimeUtc.Ticks);
-            }
-            catch (Exception ex)
-            {
-                Log("清单跳过：" + f + " / " + ex.Message);
-            }
-        }
-    }
-
-    async Task RunRoundsAsync(string id, string src, string dst, CancellationToken ct)
-    {
-        for (int round = 1; round <= 1000; round++)
-        {
-            ct.ThrowIfCancellationRequested();
-            var pending = db.PendingFiles(id);
-
-            if (pending.Count == 0)
-            {
-                status.Text = "完成";
-                Log("全部文件已完成并验证。" );
-                return;
-            }
-
-            Log($"第 {round} 轮：待处理 {pending.Count} 个文件。" );
-            bool disconnected = false;
-            int completedThisRound = 0;
-
-            foreach (var file in pending)
-            {
-                ct.ThrowIfCancellationRequested();
-                status.Text = $"第 {round} 轮：{file.RelativePath}";
-
-                var result = await CopyOneAsync(id, src, dst, file, ct);
-                if (result == CopyResult.Disconnected)
-                {
-                    disconnected = true;
-                    break;
-                }
-
-                if (result == CopyResult.Success)
-                    completedThisRound++;
-
-                UpdateCounters();
-            }
-
-            if (disconnected)
-            {
-                status.Text = "源盘疑似掉盘，已暂停";
-                Log("检测到 I/O/设备异常，停止继续读取，避免反复轰击设备。请重新连接/重启后点击继续。" );
-                return;
-            }
-
-            if (completedThisRound == 0 && pending.Count > 0)
-            {
-                Log("本轮没有新增成功文件；等待 2 秒后进入下一轮，避免连续高频重试。" );
-                await Task.Delay(2000, ct);
-            }
-            else
-            {
-                await Task.Delay(200, ct);
-            }
-        }
-
-        status.Text = "达到本次最大重试轮数";
-        Log("达到 1000 轮重试上限。未完成文件仍保留在数据库中，可再次点击继续。" );
-    }
-
-    async Task<CopyResult> CopyOneAsync(string id, string src, string dst, JobFile f, CancellationToken ct)
-    {
-        var source = Path.Combine(src, f.RelativePath);
-        var target = Path.Combine(dst, f.RelativePath);
-        var partial = target + ".partial";
-
-        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-        int attempt = db.BeginAttempt(f.Id);
-
+        _cts=new CancellationTokenSource();_start.Enabled=false;_pause.Enabled=true;
+        CancellationToken token=_cts.Token;
         try
         {
-            var fi = new FileInfo(source);
-            if (!fi.Exists)
-                throw new FileNotFoundException("源文件不存在", source);
-
-            if (fi.Length != f.Length || fi.LastWriteTimeUtc.Ticks != f.LastWriteTicks)
+            var db=new TaskDatabase(dbPath);var engine=new RescueEngine(db);
+            engine.Message+=Log;engine.Current+=s=>Ui(()=>_current.Text="当前文件："+s);engine.ProgressChanged+=()=>Ui(UpdateCounters);
+            if(!db.ScanComplete)
             {
-                db.Mark(f.Id, "SourceChanged", null);
-                db.EndAttempt(attempt, "SourceChanged", null, "源文件大小或修改时间已改变");
-                TryDeletePartial(partial);
-                return CopyResult.Failed;
+                _status.Text="正在扫描文件清单…";Log("开始扫描源目录："+task.Source);
+                await Task.Run(()=>engine.ScanAsync(task.Source,token),_cts.Token);
+                db.MarkScanComplete(true);RefreshFileList();Log("文件清单扫描完成。");
             }
-
-            long offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
-            if (offset > f.Length)
-            {
-                TryDeletePartial(partial);
-                offset = 0;
-            }
-
-            // If the database checkpoint is behind the actual .partial length,
-            // discard the uncheckpointed tail. This makes restart recovery safe.
-            offset = Math.Min(offset, Math.Max(0, f.CheckpointOffset));
-
-            db.MarkCopying(f.Id, offset);
-
-            // Important: these streams are scoped only to the actual copy.
-            // They MUST be disposed before hashing or renaming the .partial file.
-            using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
-                       1024 * 1024, FileOptions.SequentialScan))
-            using (var output = new FileStream(partial, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None,
-                       1024 * 1024, FileOptions.SequentialScan))
-            {
-                input.Position = offset;
-                output.Position = offset;
-                output.SetLength(offset);
-
-                var buffer = new byte[4 * 1024 * 1024];
-                long done = offset;
-
-                while (done < f.Length)
-                {
-                    ct.ThrowIfCancellationRequested();
-
-                    int want = (int)Math.Min(buffer.Length, f.Length - done);
-                    int n = await input.ReadAsync(buffer.AsMemory(0, want), ct);
-                    if (n <= 0)
-                        throw new EndOfStreamException("源文件提前结束");
-
-                    await output.WriteAsync(buffer.AsMemory(0, n), ct);
-                    output.Flush(true);
-
-                    done += n;
-                    db.Checkpoint(f.Id, done);
-                }
-            }
-
-            // From this point onward the .partial file has no open handle from
-            // the copy phase. Hashing and Move are therefore safe on Windows.
-            ct.ThrowIfCancellationRequested();
-            string destinationHash = await HashFileAsync(partial, ct);
-
-            var fi2 = new FileInfo(source);
-            if (!fi2.Exists || fi2.Length != f.Length || fi2.LastWriteTimeUtc.Ticks != f.LastWriteTicks)
-            {
-                db.Mark(f.Id, "SourceChanged", null);
-                db.EndAttempt(attempt, "SourceChanged", null, "复制后源文件大小或修改时间已改变");
-                TryDeletePartial(partial);
-                return CopyResult.Failed;
-            }
-
-            if (new FileInfo(partial).Length != f.Length)
-                throw new IOException("目标长度校验失败");
-
-            // A second hash of the source makes the verification cryptographic:
-            // destinationHash must match the source bytes read after the copy.
-            string sourceHash = await HashFileAsync(source, ct);
-            if (!string.Equals(sourceHash, destinationHash, StringComparison.OrdinalIgnoreCase))
-            {
-                // A full .partial with a hash mismatch is not safe to resume.
-                // Discard it so the next attempt really rereads the source.
-                TryDeletePartial(partial);
-                db.ResetCheckpoint(f.Id);
-                throw new IOException($"SHA-256 校验失败：源={sourceHash} 目标={destinationHash}");
-            }
-
-            // The source metadata was checked again after the cryptographic read.
-            var fi3 = new FileInfo(source);
-            if (!fi3.Exists || fi3.Length != f.Length || fi3.LastWriteTimeUtc.Ticks != f.LastWriteTicks)
-            {
-                db.Mark(f.Id, "SourceChanged", null);
-                db.EndAttempt(attempt, "SourceChanged", null, "SHA-256 校验期间源文件发生变化");
-                TryDeletePartial(partial);
-                return CopyResult.Failed;
-            }
-
-            // The old destination is removed only after the new data has passed
-            // size + SHA-256 + source-stability checks.
-            if (File.Exists(target))
-                File.Delete(target);
-
-            File.Move(partial, target);
-            File.SetLastWriteTimeUtc(target, fi3.LastWriteTimeUtc);
-
-            db.Mark(f.Id, "Success", destinationHash);
-            db.EndAttempt(attempt, "Success", destinationHash, null);
-            return CopyResult.Success;
+            _status.Text="正在分段抢救…";await Task.Run(()=>engine.RunAsync(task.Source,task.Target,token),token);_status.Text="本轮处理结束；可检查失败区段并稍后继续。";
         }
-        catch (OperationCanceledException)
-        {
-            db.EndAttempt(attempt, "Paused", null, "用户暂停");
-            throw;
-        }
-        catch (IOException ex)
-        {
-            db.Mark(f.Id, "Failed", null);
-            db.EndAttempt(attempt, "Failed", null, ex.Message);
-            Log($"失败：{f.RelativePath} / {ex.Message}");
-            return IsDeviceGone(src) ? CopyResult.Disconnected : CopyResult.Failed;
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            db.Mark(f.Id, "Failed", null);
-            db.EndAttempt(attempt, "Failed", null, ex.Message);
-            Log($"访问失败：{f.RelativePath} / {ex.Message}");
-            return CopyResult.Failed;
-        }
+        catch(OperationCanceledException){_status.Text="已暂停，区段状态已保存。";Log("已暂停。已验证区段保留，当前未完成区段下次重新读取。");}
+        catch(Exception ex){_status.Text="发生错误";Log("程序异常："+ex);}
+        finally{_cts.Dispose();_cts=null;_start.Enabled=true;_pause.Enabled=false;RefreshFileList();UpdateCounters();}
     }
 
-    static async Task<string> HashFileAsync(string path, CancellationToken ct)
+    private void UpdateCounters()
     {
-        using var sha = SHA256.Create();
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-            1024 * 1024, FileOptions.SequentialScan);
-        var h = await sha.ComputeHashAsync(fs, ct);
-        return Convert.ToHexString(h);
+        if(_selectedId is null)return;string? p=_catalog.GetDatabasePath(_selectedId);if(p is null||!File.Exists(p))return;
+        var c=new TaskDatabase(p).GetCounters();_counts.Text=$"文件：{c.Verified}/{c.Files} 已验证 | 待处理：{c.Pending} | 文件失败：{c.Failed} | 区段：{c.ChunksVerified}/{c.ChunksTotal} 已验证 | 区段失败：{c.ChunksFailed}";
+        _progress.Value=c.ChunksTotal==0?0:Math.Clamp((int)(100.0*c.ChunksVerified/c.ChunksTotal),0,100);
     }
 
-    static bool IsDeviceGone(string sourceRoot)
+    private void RunRescan()
     {
         try
         {
-            string root = Path.GetPathRoot(Path.GetFullPath(sourceRoot))!;
-            return !Directory.Exists(root);
+            using var p=Process.Start(new ProcessStartInfo("diskpart.exe"){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true})!;
+            p.StandardInput.WriteLine("rescan");p.StandardInput.WriteLine("exit");p.StandardInput.Close();string output=p.StandardOutput.ReadToEnd();p.WaitForExit();Log(output);_status.Text="已请求 Windows 重新扫描磁盘。";
         }
-        catch
-        {
-            return true;
-        }
+        catch(Exception ex){Log("重新扫描失败："+ex.Message);}
     }
 
-    static string NormalizePath(string path)
+    private void Log(string message)=>Ui(()=>_log.AppendText($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}"));
+    private void Ui(Action action){if(IsDisposed)return;if(InvokeRequired){try{BeginInvoke(action);}catch(ObjectDisposedException){} }else action();}
+    private void OnClosing(object? sender,FormClosingEventArgs e)
     {
-        string full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return full.Length == 0 ? Path.DirectorySeparatorChar.ToString() : full;
+        if(_cts is null)return;e.Cancel=true;_cts.Cancel();_status.Text="正在等待当前磁盘 I/O 安全结束…";_pause.Enabled=false;_start.Enabled=false;
+        _=Task.Run(async()=>{while(_cts is not null)await Task.Delay(100);Ui(Close);});
     }
 
-    static bool IsSubdirectory(string candidate, string parent)
+    private static string ResolveStorageRoot()
     {
-        string c = NormalizePath(candidate) + Path.DirectorySeparatorChar;
-        string p = NormalizePath(parent) + Path.DirectorySeparatorChar;
-        return c.StartsWith(p, StringComparison.OrdinalIgnoreCase);
-    }
-
-    static void TryDeletePartial(string path)
-    {
+        string appData=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SSDRescue");
+        string modeFile=Path.Combine(appData,"storage-mode.txt");
+        string portable=Path.Combine(AppContext.BaseDirectory,"SSDRescueData");
         try
         {
-            if (File.Exists(path))
-                File.Delete(path);
+            if(File.Exists(modeFile))
+                return string.Equals(File.ReadAllText(modeFile).Trim(),"portable",StringComparison.OrdinalIgnoreCase)?portable:appData;
+            if(File.Exists(Path.Combine(portable,"catalog.db")))return portable;
         }
-        catch
-        {
-            // Never let cleanup failure mask the source-safety logic.
-        }
+        catch{}
+        return appData;
     }
 
-    void UpdateCounters()
+    private static string Normalize(string path)
     {
-        if (jobId is null)
-            return;
-
-        var c = db.Counts(jobId);
-        counters.Text = $"总计 {c.total} | 已验证 {c.ok} | 待处理 {c.pending} | 失败 {c.failed} | 源文件变化 {c.changed}";
-        progress.Value = c.total == 0 ? 0 : Math.Clamp((int)(100.0 * c.ok / c.total), 0, 100);
+        string full=Path.GetFullPath(path.Trim());
+        string root=Path.GetPathRoot(full)??string.Empty;
+        return string.Equals(full,root,StringComparison.OrdinalIgnoreCase)?root:full.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
     }
-
-    void RunRescan()
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("diskpart.exe")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-
-            using var p = Process.Start(psi)!;
-            p.StandardInput.WriteLine("rescan");
-            p.StandardInput.WriteLine("exit");
-            p.StandardInput.Close();
-
-            var output = p.StandardOutput.ReadToEnd();
-            p.WaitForExit();
-
-            Log(output);
-            status.Text = "已请求 Windows 重新扫描磁盘。";
-        }
-        catch (Exception ex)
-        {
-            Log("重新扫描失败：" + ex.Message);
-        }
-    }
-
-    void Log(string s)
-    {
-        if (InvokeRequired)
-        {
-            if (!IsDisposed)
-                BeginInvoke(() => Log(s));
-            return;
-        }
-
-        logBox.AppendText($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {s}\r\n");
-    }
-}
-
-internal static class VolumeIdentity
-{
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool GetVolumeInformation(
-        string lpRootPathName,
-        StringBuilder? lpVolumeNameBuffer,
-        int nVolumeNameSize,
-        out uint lpVolumeSerialNumber,
-        out uint lpMaximumComponentLength,
-        out uint lpFileSystemFlags,
-        StringBuilder? lpFileSystemNameBuffer,
-        int nFileSystemNameSize);
-
-    public static uint GetSerial(string path)
-    {
-        string root = Path.GetPathRoot(Path.GetFullPath(path))
-            ?? throw new IOException("无法确定源目录所在磁盘");
-        if (!GetVolumeInformation(root, null, 0, out uint serial, out _, out _, null, 0))
-            throw new IOException($"GetVolumeInformation 失败，Win32 错误 {Marshal.GetLastWin32Error()}");
-        return serial;
-    }
-}
-
-public enum CopyResult
-{
-    Success,
-    Failed,
-    Disconnected
-}
-
-public sealed record JobFile(long Id, string RelativePath, long Length, long LastWriteTicks, long CheckpointOffset);
-
-public sealed class JobDb
-{
-    readonly string cs;
-
-    public JobDb(string path)
-    {
-        cs = new SqliteConnectionStringBuilder
-        {
-            DataSource = path,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Default
-        }.ToString();
-
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = @"
-CREATE TABLE IF NOT EXISTS jobs(
-    id TEXT PRIMARY KEY,
-    source TEXT NOT NULL,
-    target TEXT NOT NULL,
-    source_serial INTEGER NOT NULL DEFAULT 0,
-    created TEXT NOT NULL,
-    updated TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS files(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id TEXT NOT NULL,
-    rel TEXT NOT NULL,
-    length INTEGER NOT NULL,
-    lastwrite INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'Pending',
-    offset INTEGER NOT NULL DEFAULT 0,
-    sha256 TEXT,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    FOREIGN KEY(job_id) REFERENCES jobs(id),
-    UNIQUE(job_id,rel)
-);
-CREATE TABLE IF NOT EXISTS attempts(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id INTEGER NOT NULL,
-    started TEXT NOT NULL,
-    ended TEXT,
-    status TEXT,
-    sha256 TEXT,
-    error TEXT
-);
-";
-        cmd.ExecuteNonQuery();
-
-        // Safe schema upgrade for jobs created by the previous test build.
-        using (var checkColumn = c.CreateCommand())
-        {
-            checkColumn.CommandText = "PRAGMA table_info(jobs)";
-            bool hasSerial = false;
-            using var reader = checkColumn.ExecuteReader();
-            while (reader.Read())
-            {
-                if (string.Equals(reader.GetString(1), "source_serial", StringComparison.OrdinalIgnoreCase))
-                {
-                    hasSerial = true;
-                    break;
-                }
-            }
-
-            if (!hasSerial)
-            {
-                using var alterColumn = c.CreateCommand();
-                alterColumn.CommandText = "ALTER TABLE jobs ADD COLUMN source_serial INTEGER NOT NULL DEFAULT 0";
-                alterColumn.ExecuteNonQuery();
-            }
-        }
-
-        using var pragma = c.CreateCommand();
-        pragma.CommandText = "PRAGMA user_version";
-        int version = Convert.ToInt32(pragma.ExecuteScalar());
-        if (version < 1)
-        {
-            using var tx = c.BeginTransaction();
-            using var alter = c.CreateCommand();
-            alter.Transaction = tx;
-            alter.CommandText = "PRAGMA user_version = 1";
-            alter.ExecuteNonQuery();
-            tx.Commit();
-        }
-    }
-
-    SqliteConnection Open()
-    {
-        var c = new SqliteConnection(cs);
-        c.Open();
-        return c;
-    }
-
-    public void UpsertJob(string id, string source, string target, uint sourceSerial)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = @"
-INSERT INTO jobs(id,source,target,source_serial,created,updated)
-VALUES($i,$s,$t,$v,$n,$n)
-ON CONFLICT(id) DO UPDATE SET
-    source=$s,
-    target=$t,
-    source_serial=$v,
-    updated=$n";
-        cmd.Parameters.AddWithValue("$i", id);
-        cmd.Parameters.AddWithValue("$s", source);
-        cmd.Parameters.AddWithValue("$t", target);
-        cmd.Parameters.AddWithValue("$v", sourceSerial);
-        cmd.Parameters.AddWithValue("$n", DateTime.UtcNow.ToString("O"));
-        cmd.ExecuteNonQuery();
-    }
-
-    public (string Id, string Source, string Target, uint SourceSerial)? GetLastJob()
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,source,target,source_serial FROM jobs ORDER BY updated DESC LIMIT 1";
-        using var r = cmd.ExecuteReader();
-
-        if (!r.Read())
-            return null;
-
-        return (r.GetString(0), r.GetString(1), r.GetString(2), Convert.ToUInt32(r.GetInt64(3)));
-    }
-
-    public (string Id, string Source, string Target, uint SourceSerial)? GetJob(string id)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,source,target,source_serial FROM jobs WHERE id=$i LIMIT 1";
-        cmd.Parameters.AddWithValue("$i", id);
-        using var r = cmd.ExecuteReader();
-        if (!r.Read())
-            return null;
-        return (r.GetString(0), r.GetString(1), r.GetString(2), Convert.ToUInt32(r.GetInt64(3)));
-    }
-
-    public int FileCount(string job)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM files WHERE job_id=$j";
-        cmd.Parameters.AddWithValue("$j", job);
-        return Convert.ToInt32(cmd.ExecuteScalar());
-    }
-
-    public void AddFile(string job, string rel, long len, long ticks)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = @"
-INSERT OR IGNORE INTO files(job_id,rel,length,lastwrite)
-VALUES($j,$r,$l,$t)";
-        cmd.Parameters.AddWithValue("$j", job);
-        cmd.Parameters.AddWithValue("$r", rel);
-        cmd.Parameters.AddWithValue("$l", len);
-        cmd.Parameters.AddWithValue("$t", ticks);
-        cmd.ExecuteNonQuery();
-    }
-
-    public List<JobFile> PendingFiles(string job)
-    {
-        var a = new List<JobFile>();
-
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = @"
-SELECT id,rel,length,lastwrite,offset
-FROM files
-WHERE job_id=$j AND status NOT IN ('Success','SourceChanged')
-ORDER BY id";
-        cmd.Parameters.AddWithValue("$j", job);
-
-        using var r = cmd.ExecuteReader();
-        while (r.Read())
-            a.Add(new JobFile(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4)));
-
-        return a;
-    }
-
-    public int BeginAttempt(long file)
-    {
-        using var c = Open();
-        using var tx = c.BeginTransaction();
-
-        using var u = c.CreateCommand();
-        u.Transaction = tx;
-        u.CommandText = "UPDATE files SET attempts=attempts+1,status='Copying' WHERE id=$i";
-        u.Parameters.AddWithValue("$i", file);
-        u.ExecuteNonQuery();
-
-        using var i = c.CreateCommand();
-        i.Transaction = tx;
-        i.CommandText = "INSERT INTO attempts(file_id,started) VALUES($i,$n); SELECT last_insert_rowid();";
-        i.Parameters.AddWithValue("$i", file);
-        i.Parameters.AddWithValue("$n", DateTime.UtcNow.ToString("O"));
-
-        var id = Convert.ToInt32(i.ExecuteScalar());
-        tx.Commit();
-        return id;
-    }
-
-    public void Checkpoint(long file, long offset)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = "UPDATE files SET offset=$o,status='Copying' WHERE id=$i";
-        cmd.Parameters.AddWithValue("$o", offset);
-        cmd.Parameters.AddWithValue("$i", file);
-        cmd.ExecuteNonQuery();
-    }
-
-    public void MarkCopying(long file, long offset)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = "UPDATE files SET status='Copying',offset=$o WHERE id=$i";
-        cmd.Parameters.AddWithValue("$o", offset);
-        cmd.Parameters.AddWithValue("$i", file);
-        cmd.ExecuteNonQuery();
-    }
-
-    public void ResetCheckpoint(long file)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = "UPDATE files SET offset=0,status='Failed',sha256=NULL WHERE id=$i";
-        cmd.Parameters.AddWithValue("$i", file);
-        cmd.ExecuteNonQuery();
-    }
-
-    public void Mark(long file, string status, string? hash)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = "UPDATE files SET status=$s,sha256=$h WHERE id=$i";
-        cmd.Parameters.AddWithValue("$s", status);
-        cmd.Parameters.AddWithValue("$h", (object?)hash ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$i", file);
-        cmd.ExecuteNonQuery();
-    }
-
-    public void EndAttempt(long id, string status, string? hash, string? error)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = @"
-UPDATE attempts
-SET ended=$n,status=$s,sha256=$h,error=$e
-WHERE id=$i";
-        cmd.Parameters.AddWithValue("$n", DateTime.UtcNow.ToString("O"));
-        cmd.Parameters.AddWithValue("$s", status);
-        cmd.Parameters.AddWithValue("$h", (object?)hash ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$e", (object?)error ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$i", id);
-        cmd.ExecuteNonQuery();
-    }
-
-    public (int total, int ok, int pending, int failed, int changed) Counts(string job)
-    {
-        using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = @"
-SELECT
-    COUNT(*),
-    SUM(CASE WHEN status='Success' THEN 1 ELSE 0 END),
-    SUM(CASE WHEN status NOT IN ('Success','SourceChanged') THEN 1 ELSE 0 END),
-    SUM(CASE WHEN status='Failed' THEN 1 ELSE 0 END),
-    SUM(CASE WHEN status='SourceChanged' THEN 1 ELSE 0 END)
-FROM files
-WHERE job_id=$j";
-        cmd.Parameters.AddWithValue("$j", job);
-
-        using var r = cmd.ExecuteReader();
-        r.Read();
-
-        return (
-            r.GetInt32(0),
-            Convert.ToInt32(r.IsDBNull(1) ? 0 : r.GetInt64(1)),
-            Convert.ToInt32(r.IsDBNull(2) ? 0 : r.GetInt64(2)),
-            Convert.ToInt32(r.IsDBNull(3) ? 0 : r.GetInt64(3)),
-            Convert.ToInt32(r.IsDBNull(4) ? 0 : r.GetInt64(4))
-        );
-    }
+    private static bool IsSubdirectory(string candidate,string parent){string c=Normalize(candidate)+Path.DirectorySeparatorChar;string p=Normalize(parent)+Path.DirectorySeparatorChar;return c.StartsWith(p,StringComparison.OrdinalIgnoreCase);}
+    private static string FormatSize(long n)=>n>=1024L*1024*1024?$"{n/1024.0/1024/1024:0.##} GiB":$"{n/1024.0/1024:0.##} MiB";
+    private sealed record TaskChoice(string Id,string Name){public override string ToString()=>Name;}
+    private sealed record FileRow(string RelativePath,string LengthText,string Status,string Sha256);
 }

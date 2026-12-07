@@ -1,8 +1,8 @@
-name: Build SSDRescue
+name: Build SSD-Rescue V3
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ "**" ]
 jobs:
   build:
     runs-on: windows-latest
@@ -11,10 +11,17 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: Publish
-        run: dotnet publish src/SSDRescue/SSDRescue.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
-      - name: Upload artifact
+      - name: Publish self-contained build
+        run: dotnet publish src/SSDRescue/SSDRescue.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish/self-contained
+      - name: Publish framework-dependent build
+        run: dotnet publish src/SSDRescue/SSDRescue.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish/framework-dependent
+      - name: Upload self-contained artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SSDRescue-win-x64
-          path: publish/
+          name: SSD-Rescue-V3-win-x64-self-contained
+          path: publish/self-contained/
+      - name: Upload framework-dependent artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SSD-Rescue-V3-win-x64-framework-dependent
+          path: publish/framework-dependent/
