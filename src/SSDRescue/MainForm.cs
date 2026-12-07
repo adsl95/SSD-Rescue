@@ -13,7 +13,9 @@ public sealed class MainForm : Form
     private readonly Label _status=new(){Text="请选择或创建任务",AutoSize=true};
     private readonly Label _current=new(){Text="当前文件：—",AutoSize=true};
     private readonly Label _counts=new(){Text="",AutoSize=true};
-    private readonly ProgressBar _progress=new(){Dock=DockStyle.Fill,Minimum=0,Maximum=100};
+    private readonly ProgressBar _progress=new(){Dock=DockStyle.Fill,Minimum=0,Maximum=100,Style=ProgressBarStyle.Continuous};
+    private readonly Label _progressText=new(){Dock=DockStyle.Fill,Text="0%",TextAlign=ContentAlignment.MiddleCenter,BackColor=Color.Transparent,ForeColor=Color.Black,Font=new Font(SystemFonts.DefaultFont,FontStyle.Bold)};
+    private readonly Panel _progressPanel=new(){Dock=DockStyle.Fill,Height=30};
     private readonly RichTextBox _log=new(){Dock=DockStyle.Fill,ReadOnly=true};
     private readonly DataGridView _files=new(){Dock=DockStyle.Fill,ReadOnly=true,AllowUserToAddRows=false,AllowUserToDeleteRows=false,AutoGenerateColumns=false,SelectionMode=DataGridViewSelectionMode.FullRowSelect,RowHeadersVisible=false};
     private readonly Button _start=new(){Text="开始 / 继续",AutoSize=true};
@@ -68,8 +70,11 @@ public sealed class MainForm : Form
         root.Controls.Add(_status,0,5);root.SetColumnSpan(_status,2);
         root.Controls.Add(_current,0,6);root.SetColumnSpan(_current,2);
         root.Controls.Add(_counts,0,7);root.SetColumnSpan(_counts,2);
-        root.Controls.Add(_progress,0,8);root.SetColumnSpan(_progress,2);
-        var split=new SplitContainer{Dock=DockStyle.Fill,Orientation=Orientation.Horizontal,SplitterDistance=230};
+        _progressPanel.Controls.Add(_progress);
+        _progressPanel.Controls.Add(_progressText);
+        _progressText.BringToFront();
+        root.Controls.Add(_progressPanel,0,8);root.SetColumnSpan(_progressPanel,2);
+        var split=new SplitContainer{Dock=DockStyle.Fill,Orientation=Orientation.Horizontal,SplitterDistance=350,Panel1MinSize=160,Panel2MinSize=110};
         _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="相对路径",DataPropertyName="RelativePath",Width=520});
         _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="大小",DataPropertyName="LengthText",Width=100});
         _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="状态",DataPropertyName="Status",Width=100});
@@ -241,7 +246,9 @@ public sealed class MainForm : Form
     {
         if(_selectedId is null)return;string? p=_catalog.GetDatabasePath(_selectedId);if(p is null||!File.Exists(p))return;
         var c=new TaskDatabase(p).GetCounters();_counts.Text=$"文件：{c.Verified}/{c.Files} 已验证 | 待处理：{c.Pending} | 文件失败：{c.Failed} | 区段：{c.ChunksVerified}/{c.ChunksTotal} 已验证 | 区段失败：{c.ChunksFailed}";
-        _progress.Value=c.ChunksTotal==0?0:Math.Clamp((int)(100.0*c.ChunksVerified/c.ChunksTotal),0,100);
+        int percent=c.ChunksTotal==0?0:Math.Clamp((int)(100.0*c.ChunksVerified/c.ChunksTotal),0,100);
+        _progress.Value=percent;
+        _progressText.Text=$"{percent}%";
     }
 
     private void RunRescan()
