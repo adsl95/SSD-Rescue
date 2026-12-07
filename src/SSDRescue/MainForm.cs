@@ -14,8 +14,7 @@ public sealed class MainForm : Form
     private readonly Label _current=new(){Text="当前文件：—",AutoSize=true};
     private readonly Label _counts=new(){Text="",AutoSize=true};
     private readonly ProgressBar _progress=new(){Dock=DockStyle.Fill,Minimum=0,Maximum=100,Style=ProgressBarStyle.Continuous};
-    private readonly Label _progressText=new(){Dock=DockStyle.Fill,Text="0%",TextAlign=ContentAlignment.MiddleCenter,BackColor=Color.Transparent,ForeColor=Color.Black,Font=new Font(SystemFonts.DefaultFont,FontStyle.Bold)};
-    private readonly Panel _progressPanel=new(){Dock=DockStyle.Fill,Height=30};
+    private readonly Label _progressText=new(){Dock=DockStyle.Fill,Text="总体进度：0%",TextAlign=ContentAlignment.MiddleLeft,Font=new Font(SystemFonts.DefaultFont,FontStyle.Bold)};
     private readonly RichTextBox _log=new(){Dock=DockStyle.Fill,ReadOnly=true};
     private readonly DataGridView _files=new(){Dock=DockStyle.Fill,ReadOnly=true,AllowUserToAddRows=false,AllowUserToDeleteRows=false,AutoGenerateColumns=false,SelectionMode=DataGridViewSelectionMode.FullRowSelect,RowHeadersVisible=false};
     private readonly Button _start=new(){Text="开始 / 继续",AutoSize=true};
@@ -45,17 +44,27 @@ public sealed class MainForm : Form
 
     private void BuildUi()
     {
-        var root=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(10),ColumnCount=2,RowCount=10};
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,105));root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute,36));root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute,42));root.RowStyles.Add(new RowStyle(SizeType.Absolute,28));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute,26));root.RowStyles.Add(new RowStyle(SizeType.Absolute,28));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent,48));root.RowStyles.Add(new RowStyle(SizeType.Percent,52));
+        // Keep the original full-width file/log panes. Only the progress area is compact.
+        var root=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(10),ColumnCount=2,RowCount=11};
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,105));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,36));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,34));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,42));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,28));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,26));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,28));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,22)); // percentage label above the bar
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,18)); // thin progress bar
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,220)); // keep the previous compact file-list/log height
+
         root.Controls.Add(new Label{Text="任务列表",AutoSize=true,Anchor=AnchorStyles.Left},0,0);root.Controls.Add(_tasks,1,0);
         root.Controls.Add(new Label{Text="任务名称",AutoSize=true,Anchor=AnchorStyles.Left},0,1);root.Controls.Add(_taskName,1,1);
         root.Controls.Add(new Label{Text="源目录",AutoSize=true,Anchor=AnchorStyles.Left},0,2);root.Controls.Add(_source,1,2);
         root.Controls.Add(new Label{Text="目标目录",AutoSize=true,Anchor=AnchorStyles.Left},0,3);root.Controls.Add(_target,1,3);
+
         var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false};
         var pickSource=new Button{Text="选择源目录",AutoSize=true};var pickTarget=new Button{Text="选择目标目录",AutoSize=true};
         var create=new Button{Text="创建新任务",AutoSize=true};var rename=new Button{Text="重命名任务",AutoSize=true};
@@ -65,22 +74,33 @@ public sealed class MainForm : Form
         create.Click+=(_,_)=>CreateTask();rename.Click+=(_,_)=>RenameTask();delete.Click+=(_,_)=>DeleteTask(false);cleanDelete.Click+=(_,_)=>DeleteTask(true);
         storage.Click+=(_,_)=>ChooseStorage();rescan.Click+=(_,_)=>RunRescan();
         actions.Controls.AddRange([pickSource,pickTarget,create,rename,delete,cleanDelete,storage,rescan,_start,_pause]);
-        _start.Click+=async(_,_)=>await StartAsync();_pause.Click+=(_,_)=>_cts?.Cancel();
         root.Controls.Add(actions,0,4);root.SetColumnSpan(actions,2);
         root.Controls.Add(_status,0,5);root.SetColumnSpan(_status,2);
         root.Controls.Add(_current,0,6);root.SetColumnSpan(_current,2);
         root.Controls.Add(_counts,0,7);root.SetColumnSpan(_counts,2);
-        _progressPanel.Controls.Add(_progress);
-        _progressPanel.Controls.Add(_progressText);
-        _progressText.BringToFront();
-        root.Controls.Add(_progressPanel,0,8);root.SetColumnSpan(_progressPanel,2);
-        var split=new SplitContainer{Dock=DockStyle.Fill,Orientation=Orientation.Horizontal,SplitterDistance=350,Panel1MinSize=160,Panel2MinSize=110};
+
+        _progressText.Text="总体进度：0%";
+        root.Controls.Add(_progressText,0,8);root.SetColumnSpan(_progressText,2);
+        _progress.Dock=DockStyle.Fill;
+        root.Controls.Add(_progress,0,9);root.SetColumnSpan(_progress,2);
+
+        var split=new SplitContainer
+        {
+            Dock=DockStyle.Fill,
+            Orientation=Orientation.Horizontal,
+            SplitterDistance=150,
+            Panel1MinSize=120,
+            Panel2MinSize=60,
+            FixedPanel=FixedPanel.Panel2
+        };
         _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="相对路径",DataPropertyName="RelativePath",Width=520});
         _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="大小",DataPropertyName="LengthText",Width=100});
         _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="状态",DataPropertyName="Status",Width=100});
         _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="SHA-256",DataPropertyName="Sha256",AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill});
-        split.Panel1.Controls.Add(_files);split.Panel2.Controls.Add(_log);
-        root.Controls.Add(split,0,9);root.SetColumnSpan(split,2);Controls.Add(root);
+        split.Panel1.Controls.Add(_files);
+        split.Panel2.Controls.Add(_log);
+        root.Controls.Add(split,0,10);root.SetColumnSpan(split,2);
+        Controls.Add(root);
         _tasks.SelectedIndexChanged+=(_,_)=>LoadSelectedTask();
     }
 
@@ -248,7 +268,7 @@ public sealed class MainForm : Form
         var c=new TaskDatabase(p).GetCounters();_counts.Text=$"文件：{c.Verified}/{c.Files} 已验证 | 待处理：{c.Pending} | 文件失败：{c.Failed} | 区段：{c.ChunksVerified}/{c.ChunksTotal} 已验证 | 区段失败：{c.ChunksFailed}";
         int percent=c.ChunksTotal==0?0:Math.Clamp((int)(100.0*c.ChunksVerified/c.ChunksTotal),0,100);
         _progress.Value=percent;
-        _progressText.Text=$"{percent}%";
+        _progressText.Text=$"总体进度：{percent}%";
     }
 
     private void RunRescan()
