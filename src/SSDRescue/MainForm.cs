@@ -488,6 +488,22 @@ public sealed class MainForm : Form
         }
         catch { }
     }
+    // Marshal work safely onto the WinForms UI thread. The closing path uses this
+    // after the background task has finished and the cancellation source is cleared.
+    private void Ui(Action action)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(action); }
+            catch (InvalidOperationException) { }
+        }
+        else
+        {
+            action();
+        }
+    }
+
     private void OnClosing(object? sender,FormClosingEventArgs e)
     {
         if(_cts is null){_uiTimer.Stop();_uiTimer.Dispose();return;}e.Cancel=true;_cts.Cancel();_status.Text="正在等待当前磁盘 I/O 安全结束…";_pause.Enabled=false;_start.Enabled=false;
