@@ -57,8 +57,8 @@ public sealed class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Absolute,26));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute,28));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute,22)); // percentage label above the bar
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute,18)); // thin progress bar
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute,220)); // keep the previous compact file-list/log height
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,32)); // restore the requested 32px progress bar
+        root.RowStyles.Add(new RowStyle(SizeType.Percent,100)); // file list and log share remaining height
 
         root.Controls.Add(new Label{Text="任务列表",AutoSize=true,Anchor=AnchorStyles.Left},0,0);root.Controls.Add(_tasks,1,0);
         root.Controls.Add(new Label{Text="任务名称",AutoSize=true,Anchor=AnchorStyles.Left},0,1);root.Controls.Add(_taskName,1,1);
@@ -74,6 +74,11 @@ public sealed class MainForm : Form
         create.Click+=(_,_)=>CreateTask();rename.Click+=(_,_)=>RenameTask();delete.Click+=(_,_)=>DeleteTask(false);cleanDelete.Click+=(_,_)=>DeleteTask(true);
         storage.Click+=(_,_)=>ChooseStorage();rescan.Click+=(_,_)=>RunRescan();
         actions.Controls.AddRange([pickSource,pickTarget,create,rename,delete,cleanDelete,storage,rescan,_start,_pause]);
+
+        // Restore the start/pause event handlers from the working original V3.
+        _start.Click+=async(_,_)=>await StartAsync();
+        _pause.Click+=(_,_)=>_cts?.Cancel();
+
         root.Controls.Add(actions,0,4);root.SetColumnSpan(actions,2);
         root.Controls.Add(_status,0,5);root.SetColumnSpan(_status,2);
         root.Controls.Add(_current,0,6);root.SetColumnSpan(_current,2);
@@ -88,10 +93,10 @@ public sealed class MainForm : Form
         {
             Dock=DockStyle.Fill,
             Orientation=Orientation.Horizontal,
-            SplitterDistance=150,
-            Panel1MinSize=120,
-            Panel2MinSize=60,
-            FixedPanel=FixedPanel.Panel2
+            SplitterDistance=190,
+            Panel1MinSize=100,
+            Panel2MinSize=100,
+            FixedPanel=FixedPanel.None
         };
         _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="相对路径",DataPropertyName="RelativePath",Width=520});
         _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="大小",DataPropertyName="LengthText",Width=100});
