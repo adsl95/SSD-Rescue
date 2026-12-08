@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Diagnostics;
 
 namespace SSDRescue;
 
@@ -7,48 +8,101 @@ public sealed class RescueEngine
     private readonly TaskDatabase _db;
     public event Action<string>? Message;
     public event Action<string>? Current;
-    public event Action? ProgressChanged;
     public RescueEngine(TaskDatabase db) => _db=db;
 
     public Task ScanAsync(string source,CancellationToken ct)
     {
-        foreach(string path in Directory.EnumerateFiles(source,"*",SearchOption.AllDirectories))
+        const int batchSize = 500;
+        var batch = new List<(string Relative, long Length, long Ticks)>(batchSize);
+        long scanned = 0;
+        foreach (string path in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                var fi=new FileInfo(path);
-                if(fi.Exists) _db.AddFile(Path.GetRelativePath(source,path),fi.Length,fi.LastWriteTimeUtc.Ticks);
+                var fi = new FileInfo(path);
+                if (fi.Exists)
+                {
+                    batch.Add((Path.GetRelativePath(source, path), fi.Length, fi.LastWriteTimeUtc.Ticks));
+                    scanned++;
+                }
+                if (batch.Count >= batchSize)
+                {
+                    _db.AddFilesBatch(batch);
+                    batch.Clear();
+                    if (scanned % 10000 == 0)
+                        Message?.Invoke($"文件清单扫描中：已登记 {scanned:N0} 个文件");
+                }
             }
-            catch(Exception ex)
+            catch (Exception ex)
             {
                 Message?.Invoke($"文件清单扫描遇到错误，任务不会被标记为扫描完成：{path} / {ex.Message}");
                 throw;
             }
         }
+        if (batch.Count > 0) _db.AddFilesBatch(batch);
+        Message?.Invoke($"文件清单扫描完成：共登记 {scanned:N0} 个文件");
         return Task.CompletedTask;
     }
 
     public async Task RunAsync(string source,string target,CancellationToken ct)
     {
-        const int maxRounds=100;
-        for(int round=1;round<=maxRounds;round++)
+        const int maxRounds = 100;
+        const int pageSize = 256;
+        var lastProgressNotice = Stopwatch.StartNew();
+
+        for (int round = 1; round <= maxRounds; round++)
         {
             ct.ThrowIfCancellationRequested();
-            var files=_db.GetFiles().Where(f=>f.Status!="Verified" && f.Status!="SourceChanged").ToList();
-            if(files.Count==0){Message?.Invoke("所有文件均已完成 SHA-256 验证。");return;}
-            Message?.Invoke($"第 {round} 轮：待处理 {files.Count} 个文件。");
-            int successes=0; bool disconnected=false;
-            foreach(var file in files)
+            long lastId = 0;
+            int successes = 0;
+            bool disconnected = false;
+            int processed = 0;
+            Message?.Invoke($"第 {round} 轮：开始处理尚未验证的文件。");
+
+            while (true)
             {
-                ct.ThrowIfCancellationRequested(); Current?.Invoke(file.RelativePath);
-                var result=await ProcessFileAsync(source,target,file,ct);
-                if(result==ProcessResult.Disconnected){disconnected=true;break;}
-                if(result==ProcessResult.Verified)successes++;
-                ProgressChanged?.Invoke();
+                ct.ThrowIfCancellationRequested();
+                var page = _db.GetPendingFilesAfter(lastId, pageSize);
+                if (page.Count == 0) break;
+
+                foreach (var file in page)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    lastId = file.Id;
+                    Current?.Invoke(file.RelativePath);
+                    var result = await ProcessFileAsync(source, target, file, ct);
+                    if (result == ProcessResult.Disconnected) { disconnected = true; break; }
+                    if (result == ProcessResult.Verified) successes++;
+                    processed++;
+                    if (processed % 1000 == 0)
+                        Message?.Invoke($"处理进度：本轮已处理 {processed:N0} 个文件，成功验证 {successes:N0} 个");
+                }
+                if (disconnected) break;
             }
-            if(disconnected){Message?.Invoke("源盘疑似掉线，已停止后续读取。请重新连接磁盘后继续。");return;}
-            await Task.Delay(successes==0?5000:500,ct);
+
+            if (disconnected)
+            {
+                Message?.Invoke("源盘疑似掉线，已停止后续读取。请重新连接磁盘后继续。");
+                return;
+            }
+
+            // No pending rows remain; this avoids loading millions of records into memory.
+            if (_db.GetPendingFilesAfter(0, 1).Count == 0)
+            {
+                Message?.Invoke("所有文件均已完成 SHA-256 验证，或已标记为源文件变化。");
+                return;
+            }
+
+            if (successes == 0)
+            {
+                Message?.Invoke("本轮没有新增成功文件，5 秒后重新检查失败项目。");
+                await Task.Delay(5000, ct);
+            }
+            else
+            {
+                await Task.Delay(500, ct);
+            }
         }
         Message?.Invoke("达到 100 轮重试上限。未完成区段仍保存在任务数据库中，可稍后继续。");
     }
@@ -79,13 +133,11 @@ public sealed class RescueEngine
                     Current?.Invoke($"{file.RelativePath} — 区段偏移 {FormatBytes(chunk.Offset)} / 大小 {FormatBytes(chunk.Length)}");
                     await CopyChunkAsync(src,partial,file,chunk,ct);
                     _db.FinishChunk(chunk.Id,"Verified",null);
-                    ProgressChanged?.Invoke();
                     Message?.Invoke($"区段完成：{file.RelativePath} [{FormatBytes(chunk.Offset)} + {FormatBytes(chunk.Length)}]");
                 }
                 catch(OperationCanceledException){_db.FinishChunk(chunk.Id,"Paused","用户暂停");throw;}
                 catch(Exception ex)
                 {
-                    _db.MarkBadChunk(chunk.Id,ex.Message);
                     _db.FinishChunk(chunk.Id,"Failed",ex.Message);
                     Message?.Invoke($"区段失败（稍后重试）：{file.RelativePath} / 偏移 {chunk.Offset} / {ex.Message}");
                     if(IsDeviceGone(source)) return ProcessResult.Disconnected;

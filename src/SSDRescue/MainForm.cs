@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Collections.Concurrent;
 
 namespace SSDRescue;
 
@@ -22,7 +23,20 @@ public sealed class MainForm : Form
     private TaskCatalog _catalog;
     private string _catalogRoot;
     private string? _selectedId;
+    private TaskDatabase? _activeTaskDb;
     private CancellationTokenSource? _cts;
+    private readonly System.Windows.Forms.Timer _uiTimer = new() { Interval = 500 };
+    private readonly ConcurrentQueue<string> _pendingLogs = new();
+    private readonly Dictionary<int, List<RescueFile>> _filePages = new();
+    private readonly Queue<int> _filePageOrder = new();
+    private readonly HashSet<int> _loadingFilePages = new();
+    private const int FilePageSize = 256;
+    private string? _pendingCurrent;
+    private DateTime _lastCounterRefresh = DateTime.MinValue;
+    private bool _isCopying;
+    private int _counterRefreshRunning;
+    private string? _activeLogPath;
+    private readonly object _logFileLock = new();
 
     public MainForm()
     {
@@ -30,6 +44,8 @@ public sealed class MainForm : Form
         _catalogRoot=ResolveStorageRoot();
         _catalog=new TaskCatalog(_catalogRoot);
         BuildUi();
+        _uiTimer.Tick += (_, _) => DrainUiUpdates();
+        _uiTimer.Start();
         RefreshTasks();
         FormClosing+=OnClosing;
         Shown+=async(_,_)=>
@@ -57,7 +73,7 @@ public sealed class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Absolute,26));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute,28));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute,22)); // percentage label above the bar
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute,32)); // restore the requested 32px progress bar
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute,32)); // 32px progress bar
         root.RowStyles.Add(new RowStyle(SizeType.Percent,100)); // file list and log share remaining height
 
         root.Controls.Add(new Label{Text="任务列表",AutoSize=true,Anchor=AnchorStyles.Left},0,0);root.Controls.Add(_tasks,1,0);
@@ -93,20 +109,22 @@ public sealed class MainForm : Form
         {
             Dock=DockStyle.Fill,
             Orientation=Orientation.Horizontal,
-            SplitterDistance=190,
+            SplitterDistance=165,
             Panel1MinSize=100,
             Panel2MinSize=100,
             FixedPanel=FixedPanel.None
         };
-        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="相对路径",DataPropertyName="RelativePath",Width=520});
-        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="大小",DataPropertyName="LengthText",Width=100});
-        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="状态",DataPropertyName="Status",Width=100});
-        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="SHA-256",DataPropertyName="Sha256",AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill});
+        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="相对路径",Width=520});
+        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="大小",Width=100});
+        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="状态",Width=100});
+        _files.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="SHA-256",AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill});
+        _files.VirtualMode = true;
+        _files.CellValueNeeded += Files_CellValueNeeded;
         split.Panel1.Controls.Add(_files);
         split.Panel2.Controls.Add(_log);
         root.Controls.Add(split,0,10);root.SetColumnSpan(split,2);
         Controls.Add(root);
-        _tasks.SelectedIndexChanged+=(_,_)=>LoadSelectedTask();
+        _tasks.SelectedIndexChanged+=async(_,_)=>await LoadSelectedTaskAsync();
     }
 
     private void PickFolder(TextBox box,string description)
@@ -154,11 +172,11 @@ public sealed class MainForm : Form
         _catalog.Rename(_selectedId,name);RefreshTasks(_selectedId);Log("任务已重命名："+name);
     }
 
-    private void DeleteTask(bool cleanPartials)
+    private async void DeleteTask(bool cleanPartials)
     {
         if(_selectedId is null)return;var task=_catalog.GetTask(_selectedId);if(task is null)return;
         string scope=cleanPartials?"删除任务记录，并尝试删除该任务目标目录中对应的 .partial 未完成文件。":"只删除任务数据库和任务记录。";
-        string warning=$"确定删除任务“{task.Name}”吗？\r\n\r\n源目录：{task.Source}\r\n目标目录：{task.Target}\r\n\r\n{scope}\r\n\r\n无论哪种操作，都不会删除已完成的备份文件。";
+        string warning=$"确定删除任务“{task.Name}”吗？\\r\\n\\r\\n源目录：{task.Source}\\r\\n目标目录：{task.Target}\\r\\n\\r\\n{scope}\\r\\n\\r\\n无论哪种操作，都不会删除已完成的备份文件。";
         if(MessageBox.Show(this,warning,"确认删除任务",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
         try
         {
@@ -167,16 +185,27 @@ public sealed class MainForm : Form
                 string? dbPath=_catalog.GetDatabasePath(task.Id);
                 if(dbPath is not null)
                 {
-                    var db=new TaskDatabase(dbPath);
-                    foreach(var f in db.GetFiles())
+                    var db = new TaskDatabase(dbPath);
+                    await Task.Run(() =>
                     {
-                        try
+                        const int pageSize = 500;
+                        int offset = 0;
+                        while (true)
                         {
-                            string p=SafePath.UnderRoot(task.Target,f.RelativePath)+".partial";
-                            if(File.Exists(p))File.Delete(p);
+                            var page = db.GetFilesPage(offset, pageSize);
+                            if (page.Count == 0) break;
+                            foreach (var f in page)
+                            {
+                                try
+                                {
+                                    string p=SafePath.UnderRoot(task.Target,f.RelativePath)+".partial";
+                                    if(File.Exists(p))File.Delete(p);
+                                }
+                                catch(Exception ex){Log("临时文件未能删除："+f.RelativePath+" / "+ex.Message);}
+                            }
+                            offset += page.Count;
                         }
-                        catch(Exception ex){Log("临时文件未能删除："+f.RelativePath+" / "+ex.Message);}
-                    }
+                    });
                 }
             }
             _catalog.DeleteTaskRecord(task.Id);Log("任务记录已删除；目标目录中的已完成文件均保留。");RefreshTasks();
@@ -208,20 +237,100 @@ public sealed class MainForm : Form
         _tasks.EndUpdate();
         if(selectId is not null){for(int i=0;i<_tasks.Items.Count;i++)if(((_tasks.Items[i] as TaskChoice)?.Id)==selectId){_tasks.SelectedIndex=i;break;}}
         if(_tasks.SelectedIndex<0&&_tasks.Items.Count>0)_tasks.SelectedIndex=0;
-        if(_tasks.Items.Count==0){_selectedId=null;_source.Clear();_target.Clear();_taskName.Clear();_files.DataSource=null;_counts.Text="没有任务";}
+        if(_tasks.Items.Count==0){_selectedId=null;_activeTaskDb=null;_activeLogPath=null;_source.Clear();_target.Clear();_taskName.Clear();_files.RowCount=0;_counts.Text="没有任务";}
     }
 
-    private void LoadSelectedTask()
+    private async Task LoadSelectedTaskAsync()
     {
         if(_tasks.SelectedItem is not TaskChoice choice)return;
-        var t=_catalog.GetTask(choice.Id);if(t is null)return;_selectedId=t.Id;_taskName.Text=t.Name;_source.Text=t.Source;_target.Text=t.Target;
-        RefreshFileList();UpdateCounters();_status.Text="已载入任务："+t.Name;
+        var t=_catalog.GetTask(choice.Id);if(t is null)return;
+        _selectedId=t.Id;_taskName.Text=t.Name;_source.Text=t.Source;_target.Text=t.Target;
+        string selectedTaskId = t.Id;
+        _activeTaskDb = null;
+        _files.RowCount = 0;
+        LoadTaskLog();
+        string? dbPath = _catalog.GetDatabasePath(t.Id);
+        try
+        {
+            var loadedDb = dbPath is not null && File.Exists(dbPath)
+                ? await Task.Run(() => new TaskDatabase(dbPath))
+                : null;
+            if (_selectedId != selectedTaskId) return;
+            _activeTaskDb = loadedDb;
+            await RefreshFileListAsync();
+            _ = UpdateCountersAsync();
+            _status.Text="已载入任务："+t.Name;
+        }
+        catch (Exception ex)
+        {
+            _activeTaskDb = null;
+            _status.Text = "载入任务数据库失败";
+            Log("载入任务数据库失败：" + ex.Message);
+        }
     }
 
-    private void RefreshFileList()
+    private async Task RefreshFileListAsync()
     {
-        if(_selectedId is null)return;string? path=_catalog.GetDatabasePath(_selectedId);if(path is null||!File.Exists(path)){_files.DataSource=null;return;}
-        var db=new TaskDatabase(path);_files.DataSource=db.GetFiles().Select(f=>new FileRow(f.RelativePath,FormatSize(f.Length),f.Status,f.Sha256??"")).ToList();
+        if (_selectedId is null || _activeTaskDb is null) { _files.RowCount = 0; return; }
+        string selectedId = _selectedId;
+        var db = _activeTaskDb;
+        _filePages.Clear(); _filePageOrder.Clear(); _loadingFilePages.Clear();
+        int count = await Task.Run(() => db.FileCount);
+        if (_selectedId != selectedId || !ReferenceEquals(_activeTaskDb, db)) return;
+        _files.RowCount = count;
+        _files.Invalidate();
+    }
+
+    private void Files_CellValueNeeded(object? sender, DataGridViewCellValueEventArgs e)
+    {
+        if (_selectedId is null || _activeTaskDb is null || e.RowIndex < 0) return;
+        int pageIndex = e.RowIndex / FilePageSize;
+        if (!_filePages.TryGetValue(pageIndex, out var page))
+        {
+            if (_loadingFilePages.Add(pageIndex))
+                _ = LoadFilePageAsync(pageIndex, _selectedId, _activeTaskDb);
+            e.Value = "读取中…";
+            return;
+        }
+        int local = e.RowIndex % FilePageSize;
+        if (local >= page.Count) return;
+        var f = page[local];
+        e.Value = e.ColumnIndex switch
+        {
+            0 => f.RelativePath,
+            1 => FormatSize(f.Length),
+            2 => f.Status,
+            3 => f.Sha256 ?? "",
+            _ => ""
+        };
+    }
+
+    private async Task LoadFilePageAsync(int pageIndex, string taskId, TaskDatabase db)
+    {
+        try
+        {
+            var page = await Task.Run(() => db.GetFilesPage(pageIndex * FilePageSize, FilePageSize));
+            if (_selectedId != taskId || !ReferenceEquals(_activeTaskDb, db)) return;
+            _filePages[pageIndex] = page;
+            _filePageOrder.Enqueue(pageIndex);
+            while (_filePageOrder.Count > 8)
+            {
+                int old = _filePageOrder.Dequeue();
+                _filePages.Remove(old);
+            }
+            int first = pageIndex * FilePageSize;
+            int last = Math.Min(first + page.Count, _files.RowCount);
+            for (int row = first; row < last; row++)
+                _files.InvalidateRow(row);
+        }
+        catch (Exception ex)
+        {
+            Log("读取文件列表分页失败：" + ex.Message);
+        }
+        finally
+        {
+            _loadingFilePages.Remove(pageIndex);
+        }
     }
 
     private async Task StartAsync()
@@ -248,32 +357,91 @@ public sealed class MainForm : Form
         }
         catch(Exception ex){MessageBox.Show(this,"启动前检查失败："+ex.Message);return;}
 
-        _cts=new CancellationTokenSource();_start.Enabled=false;_pause.Enabled=true;
+        _cts=new CancellationTokenSource();_start.Enabled=false;_pause.Enabled=true;_tasks.Enabled=false;
         CancellationToken token=_cts.Token;
         try
         {
-            var db=new TaskDatabase(dbPath);var engine=new RescueEngine(db);
-            engine.Message+=Log;engine.Current+=s=>Ui(()=>_current.Text="当前文件："+s);engine.ProgressChanged+=()=>Ui(UpdateCounters);
+            var db = _activeTaskDb;
+            if (db is null)
+            {
+                db = await Task.Run(() => new TaskDatabase(dbPath));
+                _activeTaskDb = db;
+            }
+            var engine=new RescueEngine(db);
+            engine.Message += Log;
+            engine.Current += s => Interlocked.Exchange(ref _pendingCurrent, s);
             if(!db.ScanComplete)
             {
                 _status.Text="正在扫描文件清单…";Log("开始扫描源目录："+task.Source);
                 await Task.Run(()=>engine.ScanAsync(task.Source,token),_cts.Token);
-                db.MarkScanComplete(true);RefreshFileList();Log("文件清单扫描完成。");
+                db.MarkScanComplete(true);await RefreshFileListAsync();Log("文件清单扫描完成。");
             }
-            _status.Text="正在分段抢救…";await Task.Run(()=>engine.RunAsync(task.Source,task.Target,token),token);_status.Text="本轮处理结束；可检查失败区段并稍后继续。";
+            _status.Text="正在分段抢救…";
+            _isCopying = true;
+            await Task.Run(()=>engine.RunAsync(task.Source,task.Target,token),token);
+            _isCopying = false;
+            _status.Text="本轮处理结束；可检查失败区段并稍后继续。";
         }
         catch(OperationCanceledException){_status.Text="已暂停，区段状态已保存。";Log("已暂停。已验证区段保留，当前未完成区段下次重新读取。");}
         catch(Exception ex){_status.Text="发生错误";Log("程序异常："+ex);}
-        finally{_cts.Dispose();_cts=null;_start.Enabled=true;_pause.Enabled=false;RefreshFileList();UpdateCounters();}
+        finally{_isCopying = false; _cts.Dispose();_cts=null;_start.Enabled=true;_pause.Enabled=false;_tasks.Enabled=true;await RefreshFileListAsync();await UpdateCountersAsync();}
     }
 
-    private void UpdateCounters()
+    private async Task UpdateCountersAsync()
     {
-        if(_selectedId is null)return;string? p=_catalog.GetDatabasePath(_selectedId);if(p is null||!File.Exists(p))return;
-        var c=new TaskDatabase(p).GetCounters();_counts.Text=$"文件：{c.Verified}/{c.Files} 已验证 | 待处理：{c.Pending} | 文件失败：{c.Failed} | 区段：{c.ChunksVerified}/{c.ChunksTotal} 已验证 | 区段失败：{c.ChunksFailed}";
-        int percent=c.ChunksTotal==0?0:Math.Clamp((int)(100.0*c.ChunksVerified/c.ChunksTotal),0,100);
-        _progress.Value=percent;
-        _progressText.Text=$"总体进度：{percent}%";
+        if (_selectedId is null || _activeTaskDb is null) return;
+        if (Interlocked.CompareExchange(ref _counterRefreshRunning, 1, 0) != 0) return;
+        string taskId = _selectedId;
+        var db = _activeTaskDb;
+        try
+        {
+            var c = await Task.Run(() => db.GetCounters());
+            if (_selectedId != taskId || !ReferenceEquals(_activeTaskDb, db)) return;
+            _counts.Text = $"文件：{c.Verified:N0}/{c.Files:N0} 已验证 | 待处理：{c.Pending:N0} | 文件失败：{c.Failed:N0} | 区段：{c.ChunksVerified:N0}/{c.ChunksTotal:N0} 已验证 | 区段失败：{c.ChunksFailed:N0}";
+            int percent = c.ChunksTotal == 0 ? (c.Files > 0 && c.Pending == 0 ? 100 : 0) : Math.Clamp((int)(100.0 * c.ChunksVerified / c.ChunksTotal), 0, 100);
+            _progress.Value = percent;
+            _progressText.Text = $"总体进度：{percent}%";
+        }
+        catch (Exception ex)
+        {
+            Log("读取任务统计失败：" + ex.Message);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _counterRefreshRunning, 0);
+        }
+    }
+
+    private void DrainUiUpdates()
+    {
+        string? current = Interlocked.Exchange(ref _pendingCurrent, null);
+        if (current is not null) _current.Text = "当前文件：" + current;
+
+        int shown = 0;
+        while (shown < 100 && _pendingLogs.TryDequeue(out string? line))
+        {
+            _log.AppendText(line + Environment.NewLine);
+            shown++;
+        }
+        while (_log.Lines.Length > 3000)
+        {
+            int remove = Math.Min(100, _log.Lines.Length - 3000);
+            int end = 0;
+            for (int i = 0; i < remove; i++)
+            {
+                end = _log.Text.IndexOf(Environment.NewLine, end, StringComparison.Ordinal);
+                if (end < 0) break;
+                end += Environment.NewLine.Length;
+            }
+            if (end <= 0) break;
+            _log.Select(0, end); _log.SelectedText = "";
+        }
+
+        if (_isCopying && _cts is not null && (DateTime.UtcNow - _lastCounterRefresh).TotalSeconds >= 5)
+        {
+            _ = UpdateCountersAsync();
+            _lastCounterRefresh = DateTime.UtcNow;
+        }
     }
 
     private void RunRescan()
@@ -286,11 +454,43 @@ public sealed class MainForm : Form
         catch(Exception ex){Log("重新扫描失败："+ex.Message);}
     }
 
-    private void Log(string message)=>Ui(()=>_log.AppendText($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}"));
-    private void Ui(Action action){if(IsDisposed)return;if(InvokeRequired){try{BeginInvoke(action);}catch(ObjectDisposedException){} }else action();}
+    private void Log(string message)
+    {
+        string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}";
+        try
+        {
+            string? path = _activeLogPath;
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                lock (_logFileLock)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
+                }
+            }
+        }
+        catch { /* Logging must never interrupt data recovery. */ }
+        _pendingLogs.Enqueue(line);
+    }
+
+    private void LoadTaskLog()
+    {
+        if (_selectedId is null) { _activeLogPath = null; return; }
+        string dir = Path.Combine(_catalogRoot, "Logs");
+        Directory.CreateDirectory(dir);
+        _activeLogPath = Path.Combine(dir, _selectedId + ".log");
+        _log.Clear();
+        if (!File.Exists(_activeLogPath)) return;
+        try
+        {
+            foreach (var line in File.ReadLines(_activeLogPath).TakeLast(1000))
+                _log.AppendText(line + Environment.NewLine);
+        }
+        catch { }
+    }
     private void OnClosing(object? sender,FormClosingEventArgs e)
     {
-        if(_cts is null)return;e.Cancel=true;_cts.Cancel();_status.Text="正在等待当前磁盘 I/O 安全结束…";_pause.Enabled=false;_start.Enabled=false;
+        if(_cts is null){_uiTimer.Stop();_uiTimer.Dispose();return;}e.Cancel=true;_cts.Cancel();_status.Text="正在等待当前磁盘 I/O 安全结束…";_pause.Enabled=false;_start.Enabled=false;
         _=Task.Run(async()=>{while(_cts is not null)await Task.Delay(100);Ui(Close);});
     }
 

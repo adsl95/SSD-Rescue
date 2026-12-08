@@ -130,6 +130,8 @@ public sealed class TaskDatabase
         cmd.CommandText = @"
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
+PRAGMA busy_timeout=10000;
+PRAGMA wal_autocheckpoint=1000;
 CREATE TABLE IF NOT EXISTS files(
  id INTEGER PRIMARY KEY AUTOINCREMENT, rel TEXT NOT NULL UNIQUE, length INTEGER NOT NULL,
  lastwrite INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'Pending', sha256 TEXT,
@@ -142,6 +144,10 @@ CREATE TABLE IF NOT EXISTS attempts(
  id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT NULL, chunk_id INTEGER,
  started_utc TEXT NOT NULL, ended_utc TEXT, status TEXT, error TEXT);
 CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_files_status_id ON files(status,id);
+CREATE INDEX IF NOT EXISTS idx_chunks_file_status_offset ON chunks(file_id,status,offset);
+CREATE INDEX IF NOT EXISTS idx_chunks_status ON chunks(status);
+CREATE INDEX IF NOT EXISTS idx_attempts_chunk_id_id ON attempts(chunk_id,id);
 ";
         cmd.ExecuteNonQuery();
     }
@@ -149,7 +155,7 @@ CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
     private SqliteConnection Open()
     {
         var c = new SqliteConnection(_cs); c.Open();
-        using var pragma=c.CreateCommand(); pragma.CommandText="PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"; pragma.ExecuteNonQuery();
+        using var pragma=c.CreateCommand(); pragma.CommandText="PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=10000; PRAGMA wal_autocheckpoint=1000;"; pragma.ExecuteNonQuery();
         return c;
     }
 
@@ -163,6 +169,69 @@ CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
     {
         using var c=Open(); using var q=c.CreateCommand(); q.CommandText="INSERT INTO metadata(key,value) VALUES('scan_complete',$v) ON CONFLICT(key) DO UPDATE SET value=$v";
         q.Parameters.AddWithValue("$v",complete?"1":"0"); q.ExecuteNonQuery();
+    }
+
+    public void AddFilesBatch(IReadOnlyList<(string Relative, long Length, long Ticks)> files)
+    {
+        if (files.Count == 0) return;
+        using var c = Open();
+        using var tx = c.BeginTransaction();
+        using var insertFile = c.CreateCommand();
+        insertFile.Transaction = tx;
+        insertFile.CommandText = "INSERT OR IGNORE INTO files(rel,length,lastwrite) VALUES($r,$l,$t)";
+        var pr = insertFile.Parameters.Add("$r", SqliteType.Text);
+        var pl = insertFile.Parameters.Add("$l", SqliteType.Integer);
+        var pt = insertFile.Parameters.Add("$t", SqliteType.Integer);
+
+        using var getId = c.CreateCommand();
+        getId.Transaction = tx;
+        getId.CommandText = "SELECT id FROM files WHERE rel=$r";
+        var gr = getId.Parameters.Add("$r", SqliteType.Text);
+
+        using var insertChunk = c.CreateCommand();
+        insertChunk.Transaction = tx;
+        insertChunk.CommandText = "INSERT OR IGNORE INTO chunks(file_id,offset,length) VALUES($id,$offset,$length)";
+        var ci = insertChunk.Parameters.Add("$id", SqliteType.Integer);
+        var co = insertChunk.Parameters.Add("$offset", SqliteType.Integer);
+        var cl = insertChunk.Parameters.Add("$length", SqliteType.Integer);
+
+        foreach (var f in files)
+        {
+            pr.Value = f.Relative; pl.Value = f.Length; pt.Value = f.Ticks;
+            insertFile.ExecuteNonQuery();
+            gr.Value = f.Relative;
+            long id = Convert.ToInt64(getId.ExecuteScalar());
+            for (long offset = 0; offset < f.Length; offset += DefaultChunkSize)
+            {
+                ci.Value = id; co.Value = offset;
+                cl.Value = (int)Math.Min(DefaultChunkSize, f.Length - offset);
+                insertChunk.ExecuteNonQuery();
+            }
+        }
+        tx.Commit();
+    }
+
+    public List<RescueFile> GetFilesPage(int offset, int limit)
+    {
+        var a = new List<RescueFile>(limit);
+        using var c = Open(); using var q = c.CreateCommand();
+        q.CommandText = "SELECT id,rel,length,lastwrite,status,sha256 FROM files ORDER BY id LIMIT $limit OFFSET $offset";
+        q.Parameters.AddWithValue("$limit", limit); q.Parameters.AddWithValue("$offset", offset);
+        using var r = q.ExecuteReader();
+        while (r.Read()) a.Add(new(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5)));
+        return a;
+    }
+
+    public List<RescueFile> GetPendingFilesAfter(long lastId, int limit)
+    {
+        var a = new List<RescueFile>(limit);
+        using var c = Open(); using var q = c.CreateCommand();
+        q.CommandText = @"SELECT id,rel,length,lastwrite,status,sha256 FROM files
+WHERE id>$id AND status NOT IN ('Verified','SourceChanged') ORDER BY id LIMIT $limit";
+        q.Parameters.AddWithValue("$id", lastId); q.Parameters.AddWithValue("$limit", limit);
+        using var r = q.ExecuteReader();
+        while (r.Read()) a.Add(new(r.GetInt64(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5)));
+        return a;
     }
 
     public void AddFile(string relative, long length, long ticks)
@@ -250,11 +319,23 @@ CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 
     public void FinishChunk(long chunkId,string status,string? error)
     {
-        using var c=Open(); using var q=c.CreateCommand();
-        q.CommandText="UPDATE chunks SET status=$s,error=$e WHERE id=$id";q.Parameters.AddWithValue("$s",status);q.Parameters.AddWithValue("$e",(object?)error??DBNull.Value);q.Parameters.AddWithValue("$id",chunkId);q.ExecuteNonQuery();
-        using var a=Open(); using var u=a.CreateCommand();
-        u.CommandText="UPDATE attempts SET ended_utc=$n,status=$s,error=$e WHERE id=(SELECT MAX(id) FROM attempts WHERE chunk_id=$id)";
-        u.Parameters.AddWithValue("$n",DateTime.UtcNow.ToString("O"));u.Parameters.AddWithValue("$s",status);u.Parameters.AddWithValue("$e",(object?)error??DBNull.Value);u.Parameters.AddWithValue("$id",chunkId);u.ExecuteNonQuery();
+        using var c=Open(); using var tx=c.BeginTransaction();
+        using(var q=c.CreateCommand())
+        {
+            q.Transaction=tx;
+            q.CommandText="UPDATE chunks SET status=$s,error=$e WHERE id=$id";
+            q.Parameters.AddWithValue("$s",status); q.Parameters.AddWithValue("$e",(object?)error??DBNull.Value); q.Parameters.AddWithValue("$id",chunkId);
+            q.ExecuteNonQuery();
+        }
+        using(var u=c.CreateCommand())
+        {
+            u.Transaction=tx;
+            u.CommandText="UPDATE attempts SET ended_utc=$n,status=$s,error=$e WHERE id=(SELECT MAX(id) FROM attempts WHERE chunk_id=$id)";
+            u.Parameters.AddWithValue("$n",DateTime.UtcNow.ToString("O")); u.Parameters.AddWithValue("$s",status);
+            u.Parameters.AddWithValue("$e",(object?)error??DBNull.Value); u.Parameters.AddWithValue("$id",chunkId);
+            u.ExecuteNonQuery();
+        }
+        tx.Commit();
     }
 
     public bool AllChunksVerified(long fileId)
@@ -268,11 +349,17 @@ CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 
     public TaskCounters GetCounters()
     {
-        using var c=Open();
-        int Scalar(string sql){using var q=c.CreateCommand();q.CommandText=sql;return Convert.ToInt32(q.ExecuteScalar()??0);}
-        return new TaskCounters(Scalar("SELECT COUNT(*) FROM files"),Scalar("SELECT COUNT(*) FROM files WHERE status='Verified'"),
-            Scalar("SELECT COUNT(*) FROM files WHERE status NOT IN ('Verified','SourceChanged')"),Scalar("SELECT COUNT(*) FROM files WHERE status IN ('Failed','VerifyFailed','SegmentFailed')"),
-            Scalar("SELECT COUNT(*) FROM chunks"),Scalar("SELECT COUNT(*) FROM chunks WHERE status='Verified'"),Scalar("SELECT COUNT(*) FROM chunks WHERE status='Failed'"));
+        using var c=Open(); using var q=c.CreateCommand();
+        q.CommandText = @"SELECT
+ (SELECT COUNT(*) FROM files),
+ (SELECT COUNT(*) FROM files WHERE status='Verified'),
+ (SELECT COUNT(*) FROM files WHERE status NOT IN ('Verified','SourceChanged')),
+ (SELECT COUNT(*) FROM files WHERE status IN ('Failed','VerifyFailed','SegmentFailed')),
+ (SELECT COUNT(*) FROM chunks),
+ (SELECT COUNT(*) FROM chunks WHERE status='Verified'),
+ (SELECT COUNT(*) FROM chunks WHERE status='Failed')";
+        using var r=q.ExecuteReader(); r.Read();
+        return new TaskCounters(r.GetInt32(0),r.GetInt32(1),r.GetInt32(2),r.GetInt32(3),r.GetInt32(4),r.GetInt32(5),r.GetInt32(6));
     }
 
     public void ResetFailedChunks(long fileId)
