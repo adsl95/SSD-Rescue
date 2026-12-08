@@ -1,4 +1,4 @@
-name: Build SSD-Rescue V3
+name: Build SSD-Rescue V3.1
 on:
   workflow_dispatch:
   push:
@@ -18,10 +18,10 @@ jobs:
       - name: Upload self-contained artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SSD-Rescue-V3-win-x64-self-contained
+          name: SSD-Rescue-V3.1-win-x64-self-contained
           path: publish/self-contained/
       - name: Upload framework-dependent artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SSD-Rescue-V3-win-x64-framework-dependent
+          name: SSD-Rescue-V3.1-win-x64-framework-dependent
           path: publish/framework-dependent/

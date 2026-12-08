@@ -30,7 +30,7 @@ public sealed class MainForm : Form
     private readonly Dictionary<int, List<RescueFile>> _filePages = new();
     private readonly Queue<int> _filePageOrder = new();
     private readonly HashSet<int> _loadingFilePages = new();
-    private const int FilePageSize = 256;
+    private const int FilePageSize = TaskDatabase.FilePageSize;
     private string? _pendingCurrent;
     private DateTime _lastCounterRefresh = DateTime.MinValue;
     private bool _isCopying;
@@ -40,7 +40,7 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text="SSD-Rescue V3 - 分段数据抢救"; Width=1120; Height=780; MinimumSize=new Size(900,650);
+        Text="SSD-Rescue V3.1 - 分段数据抢救"; Width=1120; Height=780; MinimumSize=new Size(900,650);
         _catalogRoot=ResolveStorageRoot();
         _catalog=new TaskCatalog(_catalogRoot);
         BuildUi();
@@ -50,11 +50,8 @@ public sealed class MainForm : Form
         FormClosing+=OnClosing;
         Shown+=async(_,_)=>
         {
-            _status.Text="正在检查并导入旧版 V2 任务（旧数据库不会被修改）…";
-            await Task.Run(()=>LegacyV2Importer.TryImport(_catalog,Path.Combine(_catalogRoot,"jobs.db"),Log));
-            RefreshTasks();
-            if(_tasks.Items.Count>0)_status.Text="旧任务检查完成。请选择任务继续。";
-            else _status.Text="请选择或创建任务";
+            _status.Text = _tasks.Items.Count > 0 ? "请选择任务继续。" : "请选择或创建任务";
+            await Task.CompletedTask;
         };
     }
 
@@ -86,10 +83,12 @@ public sealed class MainForm : Form
         var create=new Button{Text="创建新任务",AutoSize=true};var rename=new Button{Text="重命名任务",AutoSize=true};
         var delete=new Button{Text="删除任务记录",AutoSize=true};var cleanDelete=new Button{Text="删除任务并清理未完成临时文件",AutoSize=true};
         var storage=new Button{Text="数据保存位置…",AutoSize=true};var rescan=new Button{Text="重新扫描磁盘",AutoSize=true};
+        var maintenance=new Button{Text="重试 / 数据库维护…",AutoSize=true};
         pickSource.Click+=(_,_)=>PickFolder(_source,"选择要抢救的源目录");pickTarget.Click+=(_,_)=>PickFolder(_target,"选择备份目标目录");
         create.Click+=(_,_)=>CreateTask();rename.Click+=(_,_)=>RenameTask();delete.Click+=(_,_)=>DeleteTask(false);cleanDelete.Click+=(_,_)=>DeleteTask(true);
         storage.Click+=(_,_)=>ChooseStorage();rescan.Click+=(_,_)=>RunRescan();
-        actions.Controls.AddRange([pickSource,pickTarget,create,rename,delete,cleanDelete,storage,rescan,_start,_pause]);
+        maintenance.Click+=(_,_)=>ShowMaintenanceDialog();
+        actions.Controls.AddRange([pickSource,pickTarget,create,rename,delete,cleanDelete,storage,rescan,maintenance,_start,_pause]);
 
         // Restore the start/pause event handlers from the working original V3.
         _start.Click+=async(_,_)=>await StartAsync();
@@ -188,11 +187,11 @@ public sealed class MainForm : Form
                     var db = new TaskDatabase(dbPath);
                     await Task.Run(() =>
                     {
-                        const int pageSize = 500;
-                        int offset = 0;
+                        const int pageSize = TaskDatabase.FilePageSize;
+                        int pageIndex = 0;
                         while (true)
                         {
-                            var page = db.GetFilesPage(offset, pageSize);
+                            var page = db.GetFilesPage(pageIndex, pageSize);
                             if (page.Count == 0) break;
                             foreach (var f in page)
                             {
@@ -203,7 +202,7 @@ public sealed class MainForm : Form
                                 }
                                 catch(Exception ex){Log("临时文件未能删除："+f.RelativePath+" / "+ex.Message);}
                             }
-                            offset += page.Count;
+                            pageIndex++;
                         }
                     });
                 }
@@ -309,7 +308,7 @@ public sealed class MainForm : Form
     {
         try
         {
-            var page = await Task.Run(() => db.GetFilesPage(pageIndex * FilePageSize, FilePageSize));
+            var page = await Task.Run(() => db.GetFilesPage(pageIndex, FilePageSize));
             if (_selectedId != taskId || !ReferenceEquals(_activeTaskDb, db)) return;
             _filePages[pageIndex] = page;
             _filePageOrder.Enqueue(pageIndex);
@@ -359,6 +358,7 @@ public sealed class MainForm : Form
 
         _cts=new CancellationTokenSource();_start.Enabled=false;_pause.Enabled=true;_tasks.Enabled=false;
         CancellationToken token=_cts.Token;
+        _isCopying = true;
         try
         {
             var db = _activeTaskDb;
@@ -377,14 +377,53 @@ public sealed class MainForm : Form
                 db.MarkScanComplete(true);await RefreshFileListAsync();Log("文件清单扫描完成。");
             }
             _status.Text="正在分段抢救…";
-            _isCopying = true;
-            await Task.Run(()=>engine.RunAsync(task.Source,task.Target,token),token);
+            int retryLimit = db.GetRetryLimit();
+            Log($"单区段最大尝试次数：{retryLimit}（包含首次读取）");
+            await Task.Run(()=>engine.RunAsync(task.Source,task.Target,retryLimit,token),token);
+            try { await Task.Run(() => db.Checkpoint()); } catch (Exception ex) { Log("数据库 WAL checkpoint 提示：" + ex.Message); }
             _isCopying = false;
             _status.Text="本轮处理结束；可检查失败区段并稍后继续。";
         }
         catch(OperationCanceledException){_status.Text="已暂停，区段状态已保存。";Log("已暂停。已验证区段保留，当前未完成区段下次重新读取。");}
         catch(Exception ex){_status.Text="发生错误";Log("程序异常："+ex);}
-        finally{_isCopying = false; _cts.Dispose();_cts=null;_start.Enabled=true;_pause.Enabled=false;_tasks.Enabled=true;await RefreshFileListAsync();await UpdateCountersAsync();}
+        finally
+        {
+            _isCopying = false;
+            try { if (_activeTaskDb is not null) await Task.Run(() => _activeTaskDb.Checkpoint()); }
+            catch (Exception ex) { Log("数据库 checkpoint 失败：" + ex.Message); }
+            _cts.Dispose(); _cts=null; _start.Enabled=true; _pause.Enabled=false; _tasks.Enabled=true;
+            await RefreshFileListAsync(); await UpdateCountersAsync();
+        }
+    }
+
+    private void ShowMaintenanceDialog()
+    {
+        var maintenanceDb = _activeTaskDb;
+        if (maintenanceDb is null) { MessageBox.Show(this, "请先选择任务。"); return; }
+        using var dialog = new Form { Text = "重试与数据库维护", Width = 430, Height = 235, StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false };
+        var label = new Label { Text = "每个区段 / 文件级错误最大尝试次数（区段首次读取计入）：", AutoSize = true, Left = 14, Top = 18 };
+        var combo = new ComboBox { Left = 14, Top = 44, Width = 385, DropDownStyle = ComboBoxStyle.DropDownList };
+        combo.Items.AddRange(new object[] { "50", "100", "200", "500" }); combo.SelectedItem = maintenanceDb.GetRetryLimit().ToString();
+        var save = new Button { Text = "保存重试设置", Left = 14, Top = 82, Width = 120 };
+        var reset = new Button { Text = "重新尝试耗尽区段", Left = 145, Top = 82, Width = 150 };
+        var check = new Button { Text = "完整性检查", Left = 306, Top = 82, Width = 100 };
+        var close = new Button { Text = "关闭", DialogResult = DialogResult.Cancel, Left = 331, Top = 145, Width = 75 };
+        save.Click += (_, _) => { if (int.TryParse(combo.SelectedItem?.ToString(), out int n)) { maintenanceDb.SetRetryLimit(n); Log($"已将单区段最大尝试次数设置为 {n}。"); MessageBox.Show(dialog, "设置已保存。", "重试设置"); } };
+        reset.Click += (_, _) =>
+        {
+            if (_cts is not null) { MessageBox.Show(dialog, "请先暂停任务。"); return; }
+            if (MessageBox.Show(dialog, "将所有 RetryExhausted 区段和文件级耗尽项目重置为待处理，并将相关尝试计数归零。已验证区段不会重新复制。继续？", "确认重新尝试", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            try { long n = maintenanceDb.ResetExhaustedChunks(); Log($"已重置 {n:N0} 个耗尽项目。"); _ = UpdateCountersAsync(); MessageBox.Show(dialog, $"已重置 {n:N0} 个耗尽项目。再次开始任务即可重试。"); }
+            catch (Exception ex) { MessageBox.Show(dialog, "数据库操作失败，状态未确认：" + ex.Message, "数据库错误", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        };
+        check.Click += async (_, _) =>
+        {
+            if (_cts is not null) { MessageBox.Show(dialog, "请先暂停任务，再执行完整性检查。"); return; }
+            try { string result = await Task.Run(() => maintenanceDb.IntegrityCheck()); Log("SQLite integrity_check：" + result); MessageBox.Show(dialog, result, "数据库完整性检查", MessageBoxButtons.OK, result == "ok" ? MessageBoxIcon.Information : MessageBoxIcon.Error); }
+            catch (Exception ex) { Log("数据库完整性检查失败：" + ex); MessageBox.Show(dialog, ex.Message, "数据库检查失败", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        };
+        dialog.Controls.AddRange(new Control[] { label, combo, save, reset, check, close }); dialog.CancelButton = close;
+        dialog.ShowDialog(this);
     }
 
     private async Task UpdateCountersAsync()
@@ -397,7 +436,7 @@ public sealed class MainForm : Form
         {
             var c = await Task.Run(() => db.GetCounters());
             if (_selectedId != taskId || !ReferenceEquals(_activeTaskDb, db)) return;
-            _counts.Text = $"文件：{c.Verified:N0}/{c.Files:N0} 已验证 | 待处理：{c.Pending:N0} | 文件失败：{c.Failed:N0} | 区段：{c.ChunksVerified:N0}/{c.ChunksTotal:N0} 已验证 | 区段失败：{c.ChunksFailed:N0}";
+            _counts.Text = $"文件：{c.Verified:N0}/{c.Files:N0} 已验证 | 待处理：{c.Pending:N0} | 文件失败：{c.Failed:N0} | 区段：{c.ChunksVerified:N0}/{c.ChunksTotal:N0} 已验证 | 区段失败：{c.ChunksFailed:N0} | 区段耗尽：{c.ChunksRetryExhausted:N0} | 文件耗尽：{c.FilesRetryExhausted:N0}";
             int percent = c.ChunksTotal == 0 ? (c.Files > 0 && c.Pending == 0 ? 100 : 0) : Math.Clamp((int)(100.0 * c.ChunksVerified / c.ChunksTotal), 0, 100);
             _progress.Value = percent;
             _progressText.Text = $"总体进度：{percent}%";
@@ -437,7 +476,7 @@ public sealed class MainForm : Form
             _log.Select(0, end); _log.SelectedText = "";
         }
 
-        if (_isCopying && _cts is not null && (DateTime.UtcNow - _lastCounterRefresh).TotalSeconds >= 5)
+        if (_isCopying && _cts is not null && (DateTime.UtcNow - _lastCounterRefresh).TotalSeconds >= 15)
         {
             _ = UpdateCountersAsync();
             _lastCounterRefresh = DateTime.UtcNow;
@@ -471,6 +510,7 @@ public sealed class MainForm : Form
         }
         catch { /* Logging must never interrupt data recovery. */ }
         _pendingLogs.Enqueue(line);
+        while (_pendingLogs.Count > 5000) _pendingLogs.TryDequeue(out _);
     }
 
     private void LoadTaskLog()

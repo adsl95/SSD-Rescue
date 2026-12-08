@@ -8,7 +8,7 @@ internal static class Program
         using var mutex = new Mutex(true, "Local\\SSDRescueV3_SingleInstance", out bool createdNew);
         if (!createdNew)
         {
-            MessageBox.Show("SSD-Rescue V3 已经在运行。为避免同一任务被两个进程同时写入，请使用现有窗口。",
+            MessageBox.Show("SSD-Rescue 已经在运行。为避免同一任务被两个进程同时写入，请使用现有窗口。",
                 "SSD-Rescue V3", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
