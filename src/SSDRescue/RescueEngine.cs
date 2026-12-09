@@ -4,6 +4,11 @@ using Microsoft.Data.Sqlite;
 
 namespace SSDRescue;
 
+public sealed record ScanResult(long FilesScanned, long ExcludedDirectories, long IssueCount)
+{
+    public bool IsComplete => IssueCount == 0;
+}
+
 /// <summary>
 /// Sequential, fail-closed rescue engine. Retry limits are per chunk, not global rounds.
 /// Database errors are deliberately allowed to escape and stop the run.
@@ -15,29 +20,137 @@ public sealed class RescueEngine
     public event Action<string>? Current;
     public RescueEngine(TaskDatabase db) => _db = db;
 
-    public Task ScanAsync(string source, CancellationToken ct)
+    public Task<ScanResult> ScanAsync(string source, CancellationToken ct)
     {
         const int batchSize = 500;
         var batch = new List<(string Relative, long Length, long Ticks)>(batchSize);
+        var pendingDirectories = new Stack<string>();
+        string sourceFullPath = Path.GetFullPath(source);
+        string sourceRoot = Path.GetPathRoot(sourceFullPath) ?? string.Empty;
+        bool sourceIsVolumeRoot = string.Equals(
+            Path.TrimEndingDirectorySeparator(sourceFullPath),
+            Path.TrimEndingDirectorySeparator(sourceRoot),
+            StringComparison.OrdinalIgnoreCase);
+
+        _db.BeginScan();
+        pendingDirectories.Push(sourceFullPath);
+
         long scanned = 0;
-        foreach (string path in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        long excludedDirectories = 0;
+        long issueCount = 0;
+
+        void RecordIssue(string path, string operation, Exception ex)
+        {
+            // Persist first. If the database cannot record an incomplete scan, let the
+            // database exception escape and stop the operation rather than hide it.
+            _db.RecordScanIssue(path, operation, ex.ToString());
+            issueCount++;
+            Message?.Invoke($"扫描异常（未纳入抢救清单）：{path} / {operation} / {ex.Message}");
+        }
+
+        while (pendingDirectories.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
-            var fi = new FileInfo(path);
-            if (!fi.Exists) continue;
-            batch.Add((Path.GetRelativePath(source, path), fi.Length, fi.LastWriteTimeUtc.Ticks));
-            scanned++;
-            if (batch.Count >= batchSize)
+            string directory = pendingDirectories.Pop();
+            bool isSourceRoot = string.Equals(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)),
+                Path.TrimEndingDirectorySeparator(sourceFullPath),
+                StringComparison.OrdinalIgnoreCase);
+
+            try
             {
-                _db.AddFilesBatch(batch);
-                batch.Clear();
-                if (scanned % 10000 == 0)
-                    Message?.Invoke($"文件清单扫描中：已登记 {scanned:N0} 个文件");
+                foreach (string path in Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var fi = new FileInfo(path);
+                        if (!fi.Exists) continue;
+                        batch.Add((Path.GetRelativePath(sourceFullPath, path), fi.Length, fi.LastWriteTimeUtc.Ticks));
+                        scanned++;
+                        if (batch.Count >= batchSize)
+                        {
+                            _db.AddFilesBatch(batch);
+                            batch.Clear();
+                            if (scanned % 10000 == 0)
+                                Message?.Invoke($"文件清单扫描中：已登记 {scanned:N0} 个文件");
+                        }
+                    }
+                    catch (UnauthorizedAccessException ex)
+                    {
+                        RecordIssue(path, "读取文件属性", ex);
+                    }
+                    catch (System.Security.SecurityException ex)
+                    {
+                        RecordIssue(path, "读取文件属性", ex);
+                    }
+                }
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                RecordIssue(directory, "枚举目录中的文件", ex);
+            }
+            catch (System.Security.SecurityException ex)
+            {
+                RecordIssue(directory, "枚举目录中的文件", ex);
+            }
+
+            try
+            {
+                foreach (string child in Directory.EnumerateDirectories(directory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string childName = Path.GetFileName(Path.TrimEndingDirectorySeparator(child));
+                    if (sourceIsVolumeRoot && isSourceRoot &&
+                        (string.Equals(childName, "System Volume Information", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(childName, "$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        excludedDirectories++;
+                        Message?.Invoke($"按规则排除卷根目录系统文件夹：{child}");
+                        continue;
+                    }
+
+                    try
+                    {
+                        var attributes = File.GetAttributes(child);
+                        if ((attributes & FileAttributes.ReparsePoint) != 0)
+                        {
+                            // Do not follow links outside the selected tree or risk loops.
+                            // This is still an unresolved scan item and blocks copying
+                            // until the user reviews/removes the reparse point.
+                            RecordIssue(child, "未跟随目录联接/重解析点",
+                                new IOException("该目录是重解析点/联接，出于安全原因未递归扫描。"));
+                            continue;
+                        }
+                        pendingDirectories.Push(child);
+                    }
+                    catch (UnauthorizedAccessException ex)
+                    {
+                        RecordIssue(child, "检查子目录属性", ex);
+                    }
+                    catch (System.Security.SecurityException ex)
+                    {
+                        RecordIssue(child, "检查子目录属性", ex);
+                    }
+                }
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                RecordIssue(directory, "枚举子目录", ex);
+            }
+            catch (System.Security.SecurityException ex)
+            {
+                RecordIssue(directory, "枚举子目录", ex);
             }
         }
+
         if (batch.Count > 0) _db.AddFilesBatch(batch);
-        Message?.Invoke($"文件清单扫描完成：共登记 {scanned:N0} 个文件");
-        return Task.CompletedTask;
+        long persistedIssues = _db.ScanIssueCount;
+        var result = new ScanResult(scanned, excludedDirectories, persistedIssues);
+        Message?.Invoke($"文件清单扫描结束：已登记 {scanned:N0} 个文件；按规则排除系统目录 {excludedDirectories:N0} 个；其他扫描异常 {persistedIssues:N0} 个。");
+        if (persistedIssues > 0)
+            Message?.Invoke("本次扫描不完整，已记录异常路径和原因；为避免漏备份，暂不开始复制。请处理权限问题后重新启动扫描。");
+        return Task.FromResult(result);
     }
 
     public async Task RunAsync(string source, string target, int maxAttemptsPerChunk, CancellationToken ct)

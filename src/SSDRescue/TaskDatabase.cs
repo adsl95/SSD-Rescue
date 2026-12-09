@@ -146,6 +146,10 @@ CREATE TABLE IF NOT EXISTS attempts(
  started_utc TEXT NOT NULL, ended_utc TEXT, status TEXT, error TEXT);
 CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS file_pages(page_index INTEGER PRIMARY KEY, first_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS scan_issues(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, operation TEXT NOT NULL,
+ error TEXT NOT NULL, created_utc TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_scan_issues_id ON scan_issues(id);
 CREATE INDEX IF NOT EXISTS idx_files_status_id ON files(status,id);
 CREATE INDEX IF NOT EXISTS idx_chunks_file_status_offset ON chunks(file_id,status,offset);
 CREATE INDEX IF NOT EXISTS idx_chunks_status ON chunks(status);
@@ -210,6 +214,29 @@ UPDATE chunks SET status='Failed',error='程序上次退出时区段未完成',n
     {
         using var c=Open(); using var q=c.CreateCommand(); q.CommandText="INSERT INTO metadata(key,value) VALUES('scan_complete',$v) ON CONFLICT(key) DO UPDATE SET value=$v";
         q.Parameters.AddWithValue("$v",complete?"1":"0"); q.ExecuteNonQuery();
+    }
+
+    public void BeginScan()
+    {
+        using var c=Open(); using var tx=c.BeginTransaction();
+        using var clear=c.CreateCommand(); clear.Transaction=tx; clear.CommandText="DELETE FROM scan_issues"; clear.ExecuteNonQuery();
+        using var mark=c.CreateCommand(); mark.Transaction=tx;
+        mark.CommandText="INSERT INTO metadata(key,value) VALUES('scan_complete','0') ON CONFLICT(key) DO UPDATE SET value='0'";
+        mark.ExecuteNonQuery(); tx.Commit();
+    }
+
+    public void RecordScanIssue(string path, string operation, string error)
+    {
+        using var c=Open(); using var q=c.CreateCommand();
+        q.CommandText="INSERT INTO scan_issues(path,operation,error,created_utc) VALUES($p,$o,$e,$u)";
+        q.Parameters.AddWithValue("$p",path); q.Parameters.AddWithValue("$o",operation);
+        q.Parameters.AddWithValue("$e",error); q.Parameters.AddWithValue("$u",DateTime.UtcNow.ToString("O"));
+        q.ExecuteNonQuery();
+    }
+
+    public long ScanIssueCount
+    {
+        get { using var c=Open(); using var q=c.CreateCommand(); q.CommandText="SELECT COUNT(*) FROM scan_issues"; return Convert.ToInt64(q.ExecuteScalar()); }
     }
 
     public void AddFilesBatch(IReadOnlyList<(string Relative, long Length, long Ticks)> files)

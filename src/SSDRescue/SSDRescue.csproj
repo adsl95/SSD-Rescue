@@ -13,4 +13,8 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.9" />
   </ItemGroup>
+  <!-- V3.1 intentionally drops V2 database migration. Exclude stale files left by overlaying this version onto an older Git checkout. -->
+  <ItemGroup>
+    <Compile Remove="LegacyV2Importer.cs" />
+  </ItemGroup>
 </Project>

@@ -373,8 +373,20 @@ public sealed class MainForm : Form
             if(!db.ScanComplete)
             {
                 _status.Text="正在扫描文件清单…";Log("开始扫描源目录："+task.Source);
-                await Task.Run(()=>engine.ScanAsync(task.Source,token),_cts.Token);
-                db.MarkScanComplete(true);await RefreshFileListAsync();Log("文件清单扫描完成。");
+                ScanResult scanResult = await Task.Run(()=>engine.ScanAsync(task.Source,token),_cts.Token);
+                await RefreshFileListAsync();
+                if (!scanResult.IsComplete)
+                {
+                    db.MarkScanComplete(false);
+                    _status.Text=$"扫描不完整：{scanResult.IssueCount:N0} 个异常，已停止复制";
+                    Log($"扫描未通过：{scanResult.IssueCount:N0} 个路径存在访问异常。异常详情已写入任务数据库和日志；修复权限后再次点击开始会重新扫描。当前不会复制不完整清单。 ");
+                    MessageBox.Show(this,
+                        $"扫描发现 {scanResult.IssueCount:N0} 个无法访问的路径。\r\n\r\n这些路径已记录，其他可访问目录也已扫描，但为避免漏备份，本次不会开始复制。\r\n\r\n请检查日志中的路径和原因，处理权限问题后再次点击开始重新扫描。",
+                        "扫描不完整", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                db.MarkScanComplete(true);
+                Log($"文件清单扫描完成：登记 {scanResult.FilesScanned:N0} 个文件；排除卷根系统目录 {scanResult.ExcludedDirectories:N0} 个。");
             }
             _status.Text="正在分段抢救…";
             int retryLimit = db.GetRetryLimit();

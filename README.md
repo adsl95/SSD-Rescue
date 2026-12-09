@@ -44,3 +44,7 @@ The framework-dependent package requires the .NET 8 Desktop Runtime on the targe
 ## Data safety
 
 The program does not intentionally write to the source. Do not run TRIM, secure erase, format, repair, or destructive disk operations on the source during recovery. Treat `.partial` files as potentially valuable recovered data. Keep the separate backup drive after verification.
+
+
+### Scan access handling
+When scanning a volume root, SSD-Rescue excludes only the root-level `System Volume Information` and `$RECYCLE.BIN` folders. Other inaccessible paths are recorded in the task database and log. If any such issue is found, copying is blocked until the path is reviewed and a subsequent scan completes without unresolved issues.
