@@ -66,7 +66,15 @@ public sealed class RescueEngine
                     {
                         var fi = new FileInfo(path);
                         if (!fi.Exists) continue;
-                        batch.Add((Path.GetRelativePath(sourceFullPath, path), fi.Length, fi.LastWriteTimeUtc.Ticks));
+                        long lastWriteTicks = GetSafeLastWriteTicks(fi, out bool invalidLastWriteTime);
+                        if (invalidLastWriteTime)
+                        {
+                            // Keep the file in the rescue list. A sentinel allows later
+                            // source-change checks to use the same safe interpretation;
+                            // content integrity is still established by SHA-256.
+                            Message?.Invoke($"文件修改时间无效，已保留文件并跳过时间戳比较：{path}");
+                        }
+                        batch.Add((Path.GetRelativePath(sourceFullPath, path), fi.Length, lastWriteTicks));
                         scanned++;
                         if (batch.Count >= batchSize)
                         {
@@ -252,6 +260,26 @@ public sealed class RescueEngine
         }
     }
 
+    // FileInfo.LastWriteTimeUtc can throw ArgumentOutOfRangeException when a filesystem
+    // returns a Win32 FILETIME outside DateTime's supported range. Keep such files in the
+    // scan and use a stable sentinel for change detection; SHA-256 remains authoritative.
+    private const long InvalidLastWriteTicks = long.MinValue;
+
+    private static long GetSafeLastWriteTicks(FileInfo info, out bool invalid)
+    {
+        try
+        {
+            DateTime value = info.LastWriteTimeUtc;
+            invalid = false;
+            return value.Ticks;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            invalid = true;
+            return InvalidLastWriteTicks;
+        }
+    }
+
     private async Task<ProcessResult> ProcessFileAsync(string source, string target, RescueFile file, int maxAttempts, CancellationToken ct)
     {
         string src = SafePath.UnderRoot(source, file.RelativePath);
@@ -276,7 +304,8 @@ public sealed class RescueEngine
                 Message?.Invoke($"源文件不存在：{file.RelativePath}");
                 return ProcessResult.Failed;
             }
-            if (fi.Length != file.Length || fi.LastWriteTimeUtc.Ticks != file.LastWriteTicks)
+            long currentLastWriteTicks = GetSafeLastWriteTicks(fi, out _);
+            if (fi.Length != file.Length || currentLastWriteTicks != file.LastWriteTicks)
             {
                 _db.MarkFile(file.Id, "SourceChanged", null, "扫描后源文件大小或修改时间发生变化");
                 Message?.Invoke($"源文件已变化，跳过：{file.RelativePath}");
@@ -325,7 +354,8 @@ public sealed class RescueEngine
             }
 
             var after = new FileInfo(src);
-            if (!after.Exists || after.Length != file.Length || after.LastWriteTimeUtc.Ticks != file.LastWriteTicks)
+            long afterLastWriteTicks = GetSafeLastWriteTicks(after, out _);
+            if (!after.Exists || after.Length != file.Length || afterLastWriteTicks != file.LastWriteTicks)
             {
                 _db.MarkFile(file.Id, "SourceChanged", null, "复制期间源文件发生变化");
                 Message?.Invoke($"源文件在复制期间发生变化：{file.RelativePath}");
@@ -363,7 +393,8 @@ public sealed class RescueEngine
             }
 
             var finalInfo = new FileInfo(src);
-            if (!finalInfo.Exists || finalInfo.Length != file.Length || finalInfo.LastWriteTimeUtc.Ticks != file.LastWriteTicks)
+            long finalLastWriteTicks = GetSafeLastWriteTicks(finalInfo, out bool invalidFinalLastWriteTime);
+            if (!finalInfo.Exists || finalInfo.Length != file.Length || finalLastWriteTicks != file.LastWriteTicks)
             {
                 _db.MarkFile(file.Id, "SourceChanged", null, "最终验证时源文件发生变化");
                 return ProcessResult.Failed;
@@ -384,7 +415,10 @@ public sealed class RescueEngine
                     throw;
                 }
             }
-            File.SetLastWriteTimeUtc(dst, finalInfo.LastWriteTimeUtc);
+            if (!invalidFinalLastWriteTime)
+                File.SetLastWriteTimeUtc(dst, finalInfo.LastWriteTimeUtc);
+            else
+                Message?.Invoke($"目标文件未设置修改时间（源文件时间戳无效），但内容 SHA-256 已验证：{file.RelativePath}");
             _db.CompleteFileVerification(file.Id, targetHash);
             return ProcessResult.Verified;
         }
